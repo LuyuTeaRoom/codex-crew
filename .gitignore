@@ -27,3 +27,6 @@ venv/
 
 # Test artifacts
 .pytest_cache/
+
+# Local validation evidence and usage snapshots
+/validation-runs/

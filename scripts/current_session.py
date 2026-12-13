@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from policy_contract import crew_start_allowed
+from policy_contract import COORDINATOR_MODELS, crew_start_allowed
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -116,9 +116,9 @@ def resolve_settings(*, runtime: dict | None = None, session_reader=None, user: 
         if conflict:
             attempts.append({"source": source, "reason": "conflicts with higher-priority current evidence"})
             break
-        known_denial = (model is not None and model not in ("gpt-6-astra", "gpt-6.1-sol")
+        known_denial = (model is not None and model not in COORDINATOR_MODELS
                         or value.get("primary") is False)
-        complete = model in ("gpt-6-astra", "gpt-6.1-sol")
+        complete = model in COORDINATOR_MODELS
         if not known_denial and not complete:
             partial.update({k: value[k] for k in ("model", "effort") if value.get(k) is not None})
             attempts.append({"source": source, "reason": "current evidence incomplete for startup"})

@@ -1,4 +1,4 @@
-"""Pure routing and handoff checks for codex-crew 0.5.0.
+"""Pure routing and handoff checks for codex-crew.
 
 This is deliberately a small, pure policy model.  It does not invoke Codex or
 persist runtime state; production callers must still perform the documented
@@ -11,17 +11,17 @@ from dataclasses import dataclass
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import shlex
+import sys
+from tempfile import NamedTemporaryFile
 from typing import Iterable
 
 
-GPT_ALLOWLIST = frozenset(
-    {
-        "gpt-6-astra",
-        "gpt-6.1-sol",
-        "gpt-6-luna",
-    }
-)
+SOL_COORDINATORS = frozenset({"gpt-6.1-sol", "gpt-6.2-sol"})
+COORDINATOR_MODELS = SOL_COORDINATORS | frozenset({"gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"})
+GPT_ALLOWLIST = COORDINATOR_MODELS | frozenset({"gpt-6-luna"})
 AVAILABILITY_CLASSES = frozenset(
     {
         "QUOTA_EXHAUSTED",
@@ -65,7 +65,7 @@ def crew_start_allowed(*, model: str | None, effort: str | None, source: str | N
     source must describe current runtime evidence or an explicit user statement
     about this conversation, never a historical/default configuration.
     """
-    return model in ("gpt-6-astra", "gpt-6.1-sol") and source in (
+    return model in COORDINATOR_MODELS and source in (
         "current_runtime", "current_rollout", "current_user_statement"
     )
 
@@ -152,9 +152,10 @@ def dispatch_candidates(*, task_kind: str, available_models: Iterable[str], coor
     """
     if task_kind not in TASK_ROUTES:
         raise ValueError(f"unknown task kind: {task_kind}")
-    if coordinator_model not in ("gpt-6-astra", "gpt-6.1-sol"):
+    if coordinator_model not in COORDINATOR_MODELS:
         raise ValueError(f"unsupported coordinator: {coordinator_model}")
-    routes = dict.fromkeys(coordinator_model if model == "gpt-6-astra" else model
+    routes = dict.fromkeys(coordinator_model if (model == "gpt-6-astra"
+                                                   or model == "gpt-6.1-sol" and coordinator_model in SOL_COORDINATORS) else model
                            for model in TASK_ROUTES[task_kind])
     available = set(available_models)
     return tuple(
@@ -171,11 +172,12 @@ def dispatch_candidates(*, task_kind: str, available_models: Iterable[str], coor
 
 def long_horizon_model(stage: str, *, coordinator_model: str = "gpt-6-astra") -> str:
     """Legacy stage default for compatibility; use capability routes for new assignments."""
-    if coordinator_model not in ("gpt-6-astra", "gpt-6.1-sol"):
+    if coordinator_model not in COORDINATOR_MODELS:
         raise ValueError(f"unsupported coordinator: {coordinator_model}")
     try:
         model = LONG_HORIZON_MODELS[stage]
-        return coordinator_model if model == "gpt-6-astra" else model
+        return coordinator_model if (model == "gpt-6-astra"
+                                                   or model == "gpt-6.1-sol" and coordinator_model in SOL_COORDINATORS) else model
     except KeyError as exc:
         raise ValueError(f"unknown long-horizon stage: {stage}") from exc
 
@@ -407,7 +409,7 @@ def validation_reusable(record: dict, *, task_id: str, revision: int, input_vers
         and bool(input_versions) and all(_text(v) for v in input_versions.values())
         and record.get("input_versions") == input_versions
         and _text(method) and record.get("method") == method
-        and isinstance(conditions, dict) and record.get("conditions") == conditions
+        and isinstance(conditions, dict) and bool(conditions) and record.get("conditions") == conditions
     )
 
 
@@ -444,13 +446,56 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def assemble_result(draft: dict, *, brief: dict, base_dir: Path, jobs: dict) -> dict:
+    """Fill mechanical fields while preserving explicit verdicts and check-time evidence."""
+    result = {**draft}
+    identity = {"task_id": brief["task_id"], "revision": brief["revision"]}
+    for key, value in {**identity, "brief_version": brief_version(brief)}.items():
+        result.setdefault(key, value)
+    artifacts = {}
+    for item in result["artifact_index"]:
+        if "version" not in item:
+            item["version"] = file_version(base_dir / item["path"])
+        artifacts[item["id"]] = item
+    for check in result["validation"]:
+        if check.get("status") not in ("PASS", "FAIL"):
+            continue
+        for key, value in identity.items():
+            check.setdefault(key, value)
+        if "job_id" not in check:
+            continue
+        job_id = check.pop("job_id")
+        job = jobs[job_id]
+        if job.get("status") not in ("SUCCEEDED", "FAILED") or type(job.get("exit_code")) is not int:
+            raise ValueError(f"job {job_id} has no completed command exit")
+        if check["status"] == "PASS" and job["exit_code"] != 0:
+            raise ValueError(f"job {job_id} exited nonzero")
+        versions = {}
+        for key in check["inputs"]:
+            source = job["check_inputs"][key]
+            if (base_dir / artifacts[key]["path"]).resolve() != Path(source["path"]):
+                raise ValueError(f"job {job_id} input path differs for {key}")
+            versions[key] = source["version"]
+        check.setdefault("method", shlex.join(job["command"]))
+        check["input_versions"] = versions
+        check["conditions"] = {**check.get("conditions", {}), "job_id": job_id,
+                               "exit_code": job["exit_code"], "log_path": job["log_path"]}
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check a crew brief or returned result; no model calls or deployment.")
     parser.add_argument("brief", type=Path)
-    parser.add_argument("--result", type=Path, help="check a returned JSON result against this original dispatch brief")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--result", type=Path, help="check a returned JSON result against this original dispatch brief")
+    mode.add_argument("--assemble-result", type=Path, metavar="OUTPUT",
+                      help="read a result draft from stdin, fill mechanical fields, then validate and save")
+    parser.add_argument("--job-index", type=Path, help="single_item.py index for draft validation job IDs")
     parser.add_argument("--base-dir", type=Path, default=Path.cwd(), help="workspace for relative artifact paths (default: cwd)")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     args = parser.parse_args()
+    if args.job_index and not args.assemble_result:
+        parser.error("--job-index requires --assemble-result")
     version = None
     try:
         raw = args.brief.read_text(encoding="utf-8")
@@ -465,13 +510,33 @@ def main() -> int:
                 else:
                     result = json.loads(returned, object_pairs_hook=_unique_object)
                     errors = validate_result(result, brief=brief, base_dir=args.base_dir, max_chars=args.max_chars)
+            elif args.assemble_result:
+                output = args.assemble_result.resolve()
+                if output == args.brief.resolve() or (args.job_index and output == args.job_index.resolve()):
+                    raise ValueError("result output must be separate from the brief and job index")
+                draft = json.loads(sys.stdin.read(args.max_chars + 1), object_pairs_hook=_unique_object)
+                jobs = json.loads(args.job_index.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)["jobs"] if args.job_index else {}
+                result = assemble_result(draft, brief=brief, base_dir=args.base_dir, jobs=jobs)
+                errors = validate_result(result, brief=brief, base_dir=args.base_dir, max_chars=args.max_chars)
+                rendered = json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+                if len(rendered) > args.max_chars:
+                    errors.append({"field": "$", "message": "generated result exceeds the raw size limit"})
+                if not errors:
+                    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as tmp:
+                        temporary = Path(tmp.name)
+                        try:
+                            tmp.write(rendered)
+                            tmp.close()
+                            os.replace(temporary, output)
+                        finally:
+                            temporary.unlink(missing_ok=True)
             else:
                 errors = validate_brief(brief, base_dir=args.base_dir, max_chars=args.max_chars)
             if not errors:
                 version = brief_version(brief)
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError, KeyError, TypeError, AttributeError) as exc:
         errors = [{"field": "$", "message": str(exc)}]
-    print(json.dumps({"result_valid" if args.result else "packet_valid": not errors,
+    print(json.dumps({"result_valid" if args.result or args.assemble_result else "packet_valid": not errors,
                       "brief_version": version, "errors": errors, "task_completion_verified": False}, ensure_ascii=False))
     return 1 if errors else 0
 

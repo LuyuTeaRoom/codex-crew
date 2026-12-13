@@ -56,6 +56,41 @@ class StartupTests(unittest.TestCase):
         self.assertEqual([policy.crew_start_allowed(model="gpt-6-astra", effort=e, source="current_runtime")
                           for e in selections], [True, True, True, True])
 
+    def test_supported_coordinators_accept_current_user_effort(self):
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
+            for effort in (None, "low", "medium", "high", "xhigh", "max", "ultra"):
+                for source in ("current_runtime", "current_rollout", "current_user_statement"):
+                    self.assertTrue(policy.crew_start_allowed(model=model, effort=effort, source=source))
+            self.assertFalse(policy.crew_start_allowed(model=model, effort="max", source="historical_config"))
+        self.assertFalse(policy.crew_start_allowed(model="gpt-6.2-luna", effort="max", source="current_runtime"))
+
+    def test_supported_routes_keep_the_current_coordinator_and_existing_workers(self):
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
+            sol = model == "gpt-6.2-sol"
+            expected = {
+                "small": (model,), "high_risk": (model,), "deterministic": (),
+                "bounded": ("gpt-6-luna", model) if sol else ("gpt-6-luna", "gpt-6.1-sol", model),
+                "batch": ("gpt-6-luna", model) if sol else ("gpt-6-luna", "gpt-6.1-sol", model),
+                "medium": (model,) if sol else ("gpt-6.1-sol", model),
+                "verification": (model,) if sol else ("gpt-6.1-sol", model),
+            }
+            for kind, route in expected.items():
+                self.assertEqual(policy.dispatch_candidates(task_kind=kind,
+                    available_models=policy.GPT_ALLOWLIST, coordinator_model=model), route)
+            for stage in ("scope", "decision"):
+                self.assertEqual(policy.long_horizon_model(stage, coordinator_model=model), model)
+            self.assertEqual(policy.long_horizon_model("bulk", coordinator_model=model), "gpt-6-luna")
+            for stage in ("implementation", "verification"):
+                self.assertEqual(policy.long_horizon_model(stage, coordinator_model=model),
+                                 model if sol else "gpt-6.1-sol")
+
+    def test_unknown_astra_and_unapproved_siblings_stay_out(self):
+        for model in ("gpt-6.3-sol", "gpt-6.3-astra-preview", "gpt-6.3-luna"):
+            with self.subTest(model=model):
+                self.assertFalse(policy.crew_start_allowed(model=model, effort="medium", source="current_runtime"))
+                with self.assertRaises(ValueError):
+                    policy.dispatch_candidates(task_kind="bounded", available_models=[model], coordinator_model=model)
+
     def test_deterministic_work_needs_no_model(self):
         self.assertEqual(policy.dispatch_candidates(task_kind="deterministic", available_models=policy.GPT_ALLOWLIST), ())
 
@@ -118,7 +153,7 @@ class AvailabilityTests(unittest.TestCase):
 
 class RoutingTests(unittest.TestCase):
     def test_default_allowlist_and_candidate_order_exclude_legacy_models(self):
-        expected_allowlist = {"gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol"}
+        expected_allowlist = {"gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}
         self.assertEqual(policy.GPT_ALLOWLIST, expected_allowlist)
 
         legacy_models = {"gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"}

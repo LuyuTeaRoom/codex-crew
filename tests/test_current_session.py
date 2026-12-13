@@ -85,6 +85,23 @@ class CurrentSessionTests(unittest.TestCase):
         self.assertEqual(result["model"], "gpt-6-astra")
         self.assertEqual(result["source"], "current_runtime")
 
+    def test_supported_primary_evidence_and_worker_rejection(self):
+        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
+            for effort in (None, "low", "ultra"):
+                evidence = {"model": model, "effort": effort}
+                result = resolve_settings(runtime=evidence,
+                    session_reader=lambda: self.fail("confirmed primary model needs no fallback"))
+                self.assertTrue(result["crew_start_allowed"])
+                self.assertEqual(result["model"], model)
+                self.assertEqual(result.get("effort"), effort)
+                self.assertFalse(resolve_settings(primary=False, runtime=evidence)["crew_start_allowed"])
+            self.log.write_bytes(self.log.read_bytes()[:self.offset] +
+                (json.dumps({"type": "turn_context", "payload": {"turn_id": "turn-a",
+                 "model": model, "effort": "high"}}) + "\n").encode())
+            result = resolve_settings(session_reader=self.session)
+            self.assertTrue(result["crew_start_allowed"])
+            self.assertEqual(result["model"], model)
+
     def test_sol_active_turn_and_leaf_identity(self):
         self.log.write_bytes(self.log.read_bytes()[:self.offset] +
             (json.dumps({"type": "turn_context", "payload": {"turn_id": "turn-a",

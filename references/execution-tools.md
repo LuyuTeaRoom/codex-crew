@@ -2,11 +2,11 @@
 
 单项执行 CLI 依赖外部 `task_process.py`，可用 `--manager` 指定；计量 CLI 可独立读取本地 rollout。这两个标准库工具不创建队列，也不会调用模型。单项工具每次只启动一条显式命令；下一项是否放行仍由主协调者判断。
 
-主模型先读本项摘要及必要产物，作出验收决定；在同一决策轮保存决定，再调用 `run` 启动已放行的下一项。可将本项启动、等待、结果摘要读取合并为一次工具往返。完整结果和日志留原位，回传状态、退出码、关键产物、异常及来源；需要核对内容时再定向读取。
+主模型用一次命令校验原简报和当前结果契约、核对实际产物及必要证据、落验收回执。命令默认只返回结论、异常与证据位置，语义或异常判断再定向补读；在同一决策轮保存决定，再调用 `run` 启动已放行的下一项。可将本项启动、等待、结果摘要读取合并为一次工具往返。完整结果和日志留原位，回传状态、退出码、关键产物、异常及来源；需要核对内容时再定向读取。
 
 ## 启动一项工作
 
-`scripts/single_item.py run` 要求给出工作目录、chat/thread ID、turn ID、job 名、进程期限、预期 JSON 结果路径、job 索引和命令。命令以 argv 形式传入，不经过 shell：
+`scripts/single_item.py run` 要求给出工作目录、chat/thread ID、turn ID、job 名、进程期限、job 索引和命令。命令以 argv 形式传入，不经过 shell：
 
 ```sh
 python3 -B scripts/single_item.py run \
@@ -18,14 +18,35 @@ python3 -B scripts/single_item.py run \
   -- python3 -B /path/to/task.py --input /path/to/input.json
 ```
 
-`--timeout` 是进程管理器的执行上限；`--wait` 是本次调用等待并轮询 job 的最长时间。等待结束仍在运行时，输出保留原 job ID、`RUNNING` 状态、退出码（尚无时为 `null`）、日志路径和 job 索引路径。使用同一个索引轮询，不会再启动任务：
+`--timeout` 是进程管理器的执行上限；`--wait` 是本次调用等待并轮询 job 的最长时间。等待结束仍在运行时，输出保留原 job ID、`RUNNING` 状态、退出码（尚无时为 `null`）、日志路径和 job 索引路径。后续查询优先使用同一个索引的有界等待，在程序内合并采样，不会再启动任务：
 
 ```sh
 python3 -B scripts/single_item.py status \
-  --job-id JOB_ID --job-index /tmp/task-a/jobs.json
+  --job-id JOB_ID --job-index /tmp/task-a/jobs.json --wait 10
 ```
 
+`status --wait`默认0，保持立即查询；`run --wait`和`status --wait`均接受有限非负秒数，实际值按当前工具等待限制和进度沟通要求选择。返回的`wait`包含limit_seconds、samples、elapsed_seconds和exhausted；等待耗尽且进程仍运行时继续返回RUNNING，执行期限耗尽才返回TIMED_OUT。内部采样只在最终回传时读取结果文件。
+
 可用 `--manager /path/to/task_process.py` 覆盖管理器位置，也可设置 `CODEX_PROCESS_MANAGER`；默认位置是 `${CODEX_HOME:-~/.codex}/process_manager/task_process.py`。若当前会话设置了 `CODEX_THREAD_ID`，`--task` 必须与其相同，这样后续 `status` 才能查询同一个 chat 的 job。结果文件缺失或不是 JSON 时，`result.state` 分别为 `missing` 或 `invalid_json`，进程状态与退出码仍单独返回。`PROCESS_FAILED` 不会因结果文件中出现某个状态字段变成成功。
+
+普通测试命令可省略 `--result`，一次回传终态、退出码和日志索引；结果状态为 `not_requested`。运行前用重复的 `--check-input ID PATH` 把实际检验的输入文件版本记录到同一个job索引。相对路径以 `--cwd` 为准。日志全文按需读取。
+
+## 生成交接
+
+```sh
+python3 -B scripts/policy_contract.py brief.json --base-dir /path/to/workspace \
+  --assemble-result result.json --job-index jobs.json < draft.json
+```
+
+草稿写实际结论、改动、产物索引、逐项验收和遗留。产物索引给出id、path、range；程序补哈希、任务ID、修订和简报指纹。已执行的 `validation` 条目写 criterion、status、inputs、evidence；引用受管命令时给 `job_id`，程序沿用启动前记录的输入版本并生成命令、日志位置和退出码。未关联命令的检查提供已有检查凭据及当时的 `input_versions`。实际未执行的检查记录原因。由原契约校验草稿生成的九字段结果，再落盘；证据版本不匹配时退回。主模型仍核对实际产物和必要证据，再决定接续。
+
+## 精简回传与文件数量
+
+结果视图在内存中生成，完整结果继续使用调用者指定的原文件。长摘要和大型列表提供有界预览、条目总数及省略标记；关键状态、验证、未完成和错误保留可见概要。result.summary与truncations合计默认最多12000个JSON字符，长summary文本最多1200字符、列表预览最多3项；原件路径、哈希和进程信息另计。validation_status_counts统计全部验证条目，失败、阻塞和未执行条目优先预览。truncations说明原件字段位置、原总数和已展示数量。回传附原件摘要和字段位置，需要完整内容时按字段定向读取。进程状态、退出码、结果文件状态分别判断，摘要不能替代业务验收。
+
+每个工作包使用一个固定目录和一份job索引，连续查询与同项修订复用原路径。新验证产物放在技能发现目录外的任务工作区，例如 `work/crew-validation/`。避免把含 SKILL.md 的快照放回技能目录，Git 忽略规则不能保证宿主忽略。已有证据保留原位，源码测试仍在 tests/。一次查询不新增summary副本、采样快照或时间戳目录；无变化不改写索引。job索引的固定锁文件继续复用。管理器仍保留每个实际启动进程的状态和日志，用于确认退出及审计。
+
+文件分两类管理：交付物、原始结果、验收及计量证据保留；只清理由本次任务产生、已确认无用的临时内容。任务验收和进程收尾后，可以按任务目录整体归档；后续清理先列出候选，再人工确认保留期限与删除范围。现有历史目录、运行中任务及其证据不自动删除。普通交付按需保存一份最终说明，避免再复制整套证据到多个位置。
 
 ## 计量本地 rollout
 
@@ -61,3 +82,23 @@ python3 -B scripts/measure_usage.py \
 计量只读取已有 rollout，不重放或重新执行工作。它统计可观察到的 usage，不补造尚未写入日志的尾部计量，也不判断任务内容是否正确或是否通过主协调者验收。
 
 评测开始时确定统一的截止点；记录一次任务验收与进程收尾，复用本工具生成一份用量结果。进行中的回合交付一次带截止时间的快照；回合结束后需要完整总量时离线补齐。报告按“实际结果、直接原因、优化动作”组织，用响应次数与平均输入、缓存/非缓存、输出来解释 token 变化，用准备、执行、验收和收尾区间解释耗时。
+
+## 模型级归因与历史审计
+
+`measure_usage.py`在原角色维度之外记录模型和推理强度。模型取原生响应明确身份或对应回合的`turn_context`，缺失为unknown，不从Worker名称或线程最后一次设置推断。响应证据保留ID、时间、源行号和可取得的`root_turn_id`；同一回合切换模型时分别归因。保留原CLI、角色汇总和缺失值语义。
+
+批量接口`extract_rollout`一次流式读取同一路径的各回合，`build_report_from_extracted`对已筛选的事件汇总和去重；用于历史审计时无需按回合反复读取整份日志。
+
+`audit_recent_usage.py`只读本地线程索引及rollout，按响应时间筛选日期，包含旧聊天在窗口内继续的活动。日期参数按指定时区解释，结束日期包含当天。例如审计两个完整自然周：
+
+```sh
+python3 -B scripts/audit_recent_usage.py \
+  --start-date 2026-11-16 --end-date 2026-11-29 \
+  --timezone Asia/Shanghai --output-dir /path/to/audit
+```
+
+本机长扫描按现有进程管理约定启动。`--discover-only`只生成来源清单；`--prepare-only`保存精简元数据；`--reuse-prepared`复用同一日期窗口的元数据，避免重新扫描原文。压缩日志通过已有`zstd`命令流式读取，不自动安装依赖，不修改原日志。
+
+输出包含来源清单、模型/强度与角色汇总、逐回合记录、父子任务关联及覆盖缺口。crew具名角色、与Worker关联的主回合、调用过crew路径的回合分别列示；出现路径或角色不等于完整流程已验收。系统辅助会话另列，不混入用户任务费用估值。审查用途只在文本或Agent路径有线索时标记，不能把所有Sol调用算作审查。
+
+可用`--rates-json /path/to/rates.json`传入有来源与核实日期的费率，`rates`按模型名映射`[非缓存输入, 缓存输入, 输出]`的每百万token费率。未提供费率或未识别模型时保留未计价数量；Standard同费率估值不是历史账单或套餐额度。失败、重试和未完成回合继续保留，质量、业务成功与净节省仍需对应产物或同条件对照。

@@ -35,6 +35,14 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(self.errors(), [])
         self.assertEqual(policy.brief_version(self.brief), policy.brief_version(dict(reversed(list(self.brief.items())))))
 
+    def test_empty_conditions_cannot_pass_or_be_reused(self):
+        check = self.result["validation"][0]
+        check["conditions"] = {}
+        self.assertTrue(any(e["field"].endswith(".conditions") for e in self.errors()))
+        self.assertFalse(policy.validation_reusable(
+            check, task_id="repair", revision=2, input_versions=check["input_versions"],
+            method=check["method"], conditions={}, dependencies_known=True))
+
     def test_pass_with_missing_acceptance_rejected(self):
         self.result["validation"].pop()
         self.assertTrue(any("missing acceptance" in e["message"] for e in self.errors()))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,24 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+
+
+MAX_PREVIEW_ITEMS = 3
+MAX_PREVIEW_FIELDS = 8
+MAX_PREVIEW_TEXT_CHARS = 80
+MAX_SUMMARY_TEXT_CHARS = 1200
+MAX_FIELD_PREVIEW_CHARS = 2400
+MAX_RESULT_VIEW_CHARS = 12000
+PRIORITY_RESULT_FIELDS = (
+    "status", "summary", "task_id", "revision", "brief_version",
+    "validation", "unfinished", "error", "errors", "artifact_index",
+    "actual_changes", "verification", "artifacts",
+)
+PRIORITY_PREVIEW_FIELDS = (
+    "status", "criterion", "id", "code", "message", "reason", "path",
+    "name", "evidence", "summary",
+)
+FAILED_VALIDATION_STATUSES = {"FAIL", "FAILED", "BLOCKED", "NOT_RUN", "NOT-RUN", "NOT RUN"}
 
 
 def manager_path(value: str | None) -> Path:
@@ -39,6 +58,8 @@ def update_index(path: Path, job_id: str, record: dict) -> None:
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = read_index(path)
+        if data["jobs"].get(job_id) == record:
+            return
         data["jobs"][job_id] = record
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
@@ -62,22 +83,174 @@ def manager_call(manager: Path, *args: str) -> dict:
     return value
 
 
+def _record_truncation(truncations: list[dict], field: str, kind: str, total: int, included: int) -> None:
+    truncations.append({
+        "field": field,
+        "kind": kind,
+        "total": total,
+        "included": included,
+        "truncated": True,
+    })
+
+
+def _marker(value: object, field: str, truncations: list[dict]) -> dict:
+    if isinstance(value, list):
+        kind, total = "list", len(value)
+        marker = {"json_type": "array", "total_items": total, "truncated": True}
+    elif isinstance(value, dict):
+        kind, total = "object", len(value)
+        marker = {"json_type": "object", "total_fields": total, "truncated": True}
+    elif isinstance(value, str):
+        kind, total = "string", len(value)
+        marker = {"json_type": "string", "total_chars": total, "truncated": True}
+    else:
+        kind, total = "value", 1
+        marker = {"json_type": type(value).__name__, "truncated": True}
+    _record_truncation(truncations, field, kind, total, 0)
+    return marker
+
+
+def _short_text(value: str, field: str, truncations: list[dict], limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    _record_truncation(truncations, field, "string", len(value), limit)
+    return value[:limit] + f"… [truncated {len(value) - limit} chars]"
+
+
+def _compact_scalar(value: object, field: str, truncations: list[dict], *, message_limit: int = MAX_PREVIEW_TEXT_CHARS) -> object:
+    if isinstance(value, str):
+        return _short_text(value, field, truncations, message_limit)
+    if isinstance(value, list) and len(value) <= MAX_PREVIEW_ITEMS and not any(isinstance(item, (list, dict)) for item in value):
+        return [
+            _short_text(item, f"{field}[{index}]", truncations, MAX_PREVIEW_TEXT_CHARS)
+            if isinstance(item, str) else item
+            for index, item in enumerate(value)
+        ]
+    if isinstance(value, (list, dict)):
+        return _marker(value, field, truncations)
+    return value
+
+
+def _compact_object(value: dict, field: str, truncations: list[dict]) -> dict:
+    keys = list(value)
+    selected = [key for key in PRIORITY_PREVIEW_FIELDS if key in value]
+    selected.extend(key for key in keys if key not in selected)
+    selected = selected[:MAX_PREVIEW_FIELDS]
+    preview = {}
+    for key in selected:
+        path = f'{field}[{json.dumps(key, ensure_ascii=False)}]'
+        text_limit = 240 if key in {"message", "reason", "summary"} else MAX_PREVIEW_TEXT_CHARS
+        preview[key] = _compact_scalar(value[key], path, truncations, message_limit=text_limit)
+    if len(keys) > len(selected):
+        _record_truncation(truncations, field, "object", len(keys), len(selected))
+    return preview
+
+
+def _compact_value(value: object, field: str, truncations: list[dict], *, summary_text: bool = False) -> object:
+    if isinstance(value, str):
+        return _short_text(value, field, truncations, MAX_SUMMARY_TEXT_CHARS if summary_text else 240)
+    if isinstance(value, dict):
+        return _compact_object(value, field, truncations)
+    if isinstance(value, list):
+        indices = list(range(len(value)))
+        if field == '$["validation"]':
+            failed = [
+                index for index, item in enumerate(value)
+                if isinstance(item, dict) and str(item.get("status", "")).upper() in FAILED_VALIDATION_STATUSES
+            ]
+            failed_set = set(failed)
+            indices = failed + [index for index in indices if index not in failed_set]
+        selected = indices[:MAX_PREVIEW_ITEMS]
+        items = []
+        for index in selected:
+            item = value[index]
+            path = f"{field}[{index}]"
+            if isinstance(item, dict):
+                items.append(_compact_object(item, path, truncations))
+            else:
+                items.append(_compact_scalar(item, path, truncations))
+        if len(value) > len(selected):
+            _record_truncation(truncations, field, "list", len(value), len(selected))
+        return items
+    return value
+
+
+def _json_chars(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _validation_status_counts(value: object) -> dict | None:
+    if not isinstance(value, list):
+        return None
+    counts: dict[str, int] = {}
+    for item in value:
+        status = item.get("status") if isinstance(item, dict) else None
+        label = str(status).upper() if status is not None else "UNKNOWN"
+        counts[label] = counts.get(label, 0) + 1
+    return {"total": len(value), "by_status": counts}
+
+
 def result_summary(path: Path) -> dict:
     if not path.is_file():
         return {"state": "missing", "path": str(path)}
     try:
-        value = json.loads(path.read_text())
+        raw = path.read_bytes()
+        value = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return {"state": "invalid_json", "path": str(path), "detail": str(exc)}
+    truncations: list[dict] = []
     if isinstance(value, dict):
-        summary = {key: value[key] for key in ("status", "summary", "task_id", "revision", "brief_version") if key in value}
-        summary["keys"] = list(value)[:32]
+        keys = list(value)
+        priority = [key for key in PRIORITY_RESULT_FIELDS if key in value]
+        remaining = [key for key in keys if key not in priority]
+        selected = (priority + remaining)[:MAX_PREVIEW_FIELDS + len(priority)]
+        summary = {"keys": [_short_text(key, f"$[{json.dumps(key, ensure_ascii=False)}]", truncations, 120) for key in keys[:32]],
+                   "keys_total": len(keys), "keys_truncated": len(keys) > 32}
+        if len(keys) > 32:
+            _record_truncation(truncations, "$", "object", len(keys), 32)
+        validation_counts = _validation_status_counts(value.get("validation"))
+        if validation_counts is not None:
+            summary["validation_status_counts"] = validation_counts
+        for key in selected:
+            field = f'$[{json.dumps(key, ensure_ascii=False)}]'
+            field_truncations: list[dict] = []
+            preview = _compact_value(value[key], field, field_truncations, summary_text=key == "summary")
+            if _json_chars(preview) > MAX_FIELD_PREVIEW_CHARS:
+                field_truncations = []
+                preview = _marker(value[key], field, field_truncations)
+            trial_summary = {**summary, key: preview}
+            trial_truncations = truncations + field_truncations
+            if _json_chars({"summary": trial_summary, "truncations": trial_truncations}) > MAX_RESULT_VIEW_CHARS:
+                field_truncations = []
+                preview = _marker(value[key], field, field_truncations)
+                trial_summary = {**summary, key: preview}
+                trial_truncations = truncations + field_truncations
+                if _json_chars({"summary": trial_summary, "truncations": trial_truncations}) > MAX_RESULT_VIEW_CHARS:
+                    break
+            summary[key] = preview
+            truncations.extend(field_truncations)
     else:
-        summary = {"json_type": type(value).__name__}
-    return {"state": "available", "path": str(path), "summary": summary}
+        field_truncations = []
+        summary = {
+            "json_type": type(value).__name__,
+            "preview": _compact_value(value, "$", field_truncations),
+        }
+        if isinstance(value, (list, dict)):
+            summary["total_items"] = len(value)
+        truncations.extend(field_truncations)
+    view_chars = _json_chars({"summary": summary, "truncations": truncations})
+    return {
+        "state": "available",
+        "path": str(path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size_bytes": len(raw),
+        "summary": summary,
+        "truncations": truncations,
+        "preview_budget": {"max_chars": MAX_RESULT_VIEW_CHARS, "used_chars": view_chars},
+    }
 
 
-def snapshot(manager: Path, index: Path, job_id: str) -> dict:
+def refresh_job(manager: Path, index: Path, job_id: str) -> tuple[dict, dict]:
     record = read_index(index)["jobs"].get(job_id)
     if record is None:
         raise ValueError(f"job id is not present in this index: {job_id}")
@@ -85,7 +258,6 @@ def snapshot(manager: Path, index: Path, job_id: str) -> dict:
     metadata_path = Path(job["metadata_path"])
     metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
     log_path = Path(job["log_path"])
-    log_bytes = log_path.stat().st_size if log_path.is_file() else 0
     current = {
         "id": job.get("id", job_id),
         "task": job.get("task"),
@@ -103,11 +275,17 @@ def snapshot(manager: Path, index: Path, job_id: str) -> dict:
     }
     record.update(current)
     update_index(index, job_id, record)
+    return current, record
+
+
+def _format_snapshot(index: Path, job_id: str, current: dict, record: dict, *, wait: dict | None = None) -> dict:
     status = current["status"]
     assessment = "RUNNING" if status not in {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "OWNER_EXITED", "START_FAILED"} else (
         "PROCESS_SUCCEEDED" if status == "SUCCEEDED" and current["exit_code"] == 0 else "PROCESS_FAILED"
     )
-    return {
+    log_path = Path(current["log_path"])
+    log_bytes = log_path.stat().st_size if log_path.is_file() else 0
+    result = {
         "job_id": job_id,
         "status": status,
         "assessment": assessment,
@@ -115,15 +293,45 @@ def snapshot(manager: Path, index: Path, job_id: str) -> dict:
         "job": current,
         "log_index": {"path": str(log_path), "bytes": log_bytes},
         "job_index": str(index),
-        "result": result_summary(Path(record["result_path"])),
+        "result": (result_summary(Path(record["result_path"])) if record.get("result_path")
+                   else {"state": "not_requested"}),
     }
+    if wait is not None:
+        result["wait"] = wait
+    return result
+
+
+def validate_wait(wait: float) -> None:
+    if not math.isfinite(wait) or wait < 0:
+        raise ValueError("--wait must be a finite non-negative number")
+
+
+def wait_for_job(manager: Path, index: Path, job_id: str, wait_seconds: float) -> dict:
+    validate_wait(wait_seconds)
+    started = time.monotonic()
+    deadline = started + wait_seconds
+    samples = 0
+    while True:
+        current, record = refresh_job(manager, index, job_id)
+        samples += 1
+        remaining = deadline - time.monotonic()
+        if current["status"] != "RUNNING" or remaining <= 0:
+            break
+        time.sleep(min(0.2, remaining))
+    elapsed = time.monotonic() - started
+    wait = {
+        "limit_seconds": wait_seconds,
+        "samples": samples,
+        "elapsed_seconds": round(elapsed, 3),
+        "exhausted": current["status"] == "RUNNING" and elapsed >= wait_seconds,
+    }
+    return _format_snapshot(index, job_id, current, record, wait=wait)
 
 
 def start(args: argparse.Namespace) -> dict:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("--timeout must be a finite positive number")
-    if not math.isfinite(args.wait) or args.wait < 0:
-        raise ValueError("--wait must be a finite non-negative number")
+    validate_wait(args.wait)
     current_task = os.environ.get("CODEX_THREAD_ID")
     if current_task and current_task != args.task:
         raise ValueError("--task must match CODEX_THREAD_ID for this managed job")
@@ -135,6 +343,15 @@ def start(args: argparse.Namespace) -> dict:
         raise NotADirectoryError(cwd)
     index = Path(args.job_index).expanduser().resolve()
     manager = manager_path(args.manager)
+    check_inputs = {}
+    if args.check_input:
+        from policy_contract import file_version
+
+        for key, path in args.check_input:
+            if not key or key in check_inputs:
+                raise ValueError("--check-input requires distinct nonempty IDs")
+            input_path = (cwd / path).resolve()
+            check_inputs[key] = {"path": str(input_path), "version": file_version(input_path)}
     started = manager_call(
         manager, "start", "--task", args.task, "--turn", args.turn,
         "--name", args.name, "--timeout", str(args.timeout), "--cwd", str(cwd),
@@ -151,18 +368,15 @@ def start(args: argparse.Namespace) -> dict:
         "cwd": str(cwd),
         "command": command,
         "timeout_s": args.timeout,
-        "result_path": str(Path(args.result).expanduser().resolve()),
+        "result_path": str(Path(args.result).expanduser().resolve()) if args.result else None,
         "created_at": started.get("created_at"),
         "log_path": started.get("log_path"),
         "metadata_path": started.get("metadata_path"),
     }
+    if check_inputs:
+        record["check_inputs"] = check_inputs
     update_index(index, job_id, record)
-    deadline = time.monotonic() + args.wait
-    while True:
-        current = snapshot(manager, index, job_id)
-        if current["status"] != "RUNNING" or time.monotonic() >= deadline:
-            return current
-        time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    return wait_for_job(manager, index, job_id, args.wait)
 
 
 def main() -> int:
@@ -175,13 +389,16 @@ def main() -> int:
     run.add_argument("--name", required=True, help="human-readable managed job name")
     run.add_argument("--timeout", required=True, type=float, help="maximum process runtime in seconds")
     run.add_argument("--wait", type=float, default=0, help="maximum time to wait before returning a snapshot")
-    run.add_argument("--result", required=True, help="expected JSON result path")
+    run.add_argument("--result", help="expected JSON result path; omit for log-only commands")
+    run.add_argument("--check-input", nargs=2, action="append", metavar=("ID", "PATH"),
+                     help="record a check input file version before launch; repeat as needed")
     run.add_argument("--job-index", required=True)
     run.add_argument("--manager", help="task_process.py path; defaults to CODEX_PROCESS_MANAGER or ~/.codex/process_manager/task_process.py")
     run.add_argument("command", nargs=argparse.REMAINDER)
     status = sub.add_parser("status", help="query an existing job without starting another")
     status.add_argument("--job-id", required=True)
     status.add_argument("--job-index", required=True)
+    status.add_argument("--wait", type=float, default=0, help="maximum time to wait for a terminal state")
     status.add_argument("--manager")
     args = parser.parse_args()
     try:
@@ -189,7 +406,7 @@ def main() -> int:
         if args.action == "run":
             result = start(args)
         else:
-            result = snapshot(manager, Path(args.job_index).expanduser().resolve(), args.job_id)
+            result = wait_for_job(manager, Path(args.job_index).expanduser().resolve(), args.job_id, args.wait)
         print(json.dumps(result, ensure_ascii=False))
         return 1 if result["assessment"] == "PROCESS_FAILED" else 0
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:

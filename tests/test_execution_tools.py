@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -244,12 +245,164 @@ class SingleItemTests(unittest.TestCase):
         data = json.loads(run.stdout) if run.stdout else {}
         return run, data, index
 
-    def invoke_status(self, index, job_id):
+    def invoke_status(self, index, job_id, *, wait=None):
+        command = [sys.executable, "-B", str(SINGLE_ITEM), "status", "--job-id", job_id,
+                  "--job-index", str(index), "--manager", str(MANAGER)]
+        if wait is not None:
+            command.extend(["--wait", str(wait)])
         return subprocess.run(
-            [sys.executable, "-B", str(SINGLE_ITEM), "status", "--job-id", job_id,
-             "--job-index", str(index), "--manager", str(MANAGER)],
+            command,
             capture_output=True, text=True, env=self.env, timeout=10,
         )
+
+    def test_large_result_is_bounded_and_original_can_be_read_back(self):
+        directory = self.root / "large-result"
+        result_path = directory / "result.json"
+        directory.mkdir()
+        original = {
+            "status": "PARTIAL",
+            "summary": "s" * 5000,
+            "task_id": "task-large",
+            "artifact_index": [{"id": f"a-{i}", "path": f"files/{i}.json"} for i in range(40)],
+            "validation": ([{"criterion": f"A{i}", "status": "PASS", "evidence": [str(i)]} for i in range(9)]
+                           + [{"criterion": "A9", "status": "FAIL", "evidence": ["failure evidence"]}]
+                           + [{"criterion": f"A{i}", "status": "PASS", "evidence": [str(i)]} for i in range(10, 30)]),
+            "unfinished": [f"item-{i}" for i in range(25)],
+            "error": {"message": "e" * 3000, "code": "DETAILS_TRUNCATED"},
+            "details": {f"section-{i}": {f"field-{j}": ["x" * 80 for _ in range(20)] for j in range(12)} for i in range(12)},
+        }
+        original.update({
+            f"extra-{i}": [{f"field-{j}": "x" * 80 for j in range(8)} for _ in range(30)]
+            for i in range(10)
+        })
+        raw = json.dumps(original, ensure_ascii=False).encode()
+        result_path.write_bytes(raw)
+        before = result_path.read_bytes()
+        helper = (
+            "import importlib.util, json; "
+            f"spec=importlib.util.spec_from_file_location('single_item', {str(SINGLE_ITEM)!r}); "
+            "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
+            f"print(json.dumps(module.result_summary(__import__('pathlib').Path({str(result_path)!r}))))"
+        )
+        run = subprocess.run([sys.executable, "-B", "-c", helper], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        summary = json.loads(run.stdout)
+        self.assertEqual(summary["state"], "available")
+        self.assertEqual(summary["path"], str(result_path))
+        self.assertEqual(summary["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(summary["summary"]["status"], "PARTIAL")
+        self.assertLess(len(summary["summary"]["summary"]), len(original["summary"]))
+        self.assertIn("artifact_index", summary["summary"])
+        self.assertIn("validation", summary["summary"])
+        self.assertIn("unfinished", summary["summary"])
+        self.assertIn("error", summary["summary"])
+        self.assertEqual(summary["summary"]["validation"][0]["status"], "FAIL")
+        self.assertEqual(summary["summary"]["validation_status_counts"], {
+            "total": 30, "by_status": {"PASS": 29, "FAIL": 1},
+        })
+        truncated_paths = {item["field"] for item in summary["truncations"]}
+        self.assertTrue(any("artifact_index" in field for field in truncated_paths))
+        self.assertTrue(any("validation" in field for field in truncated_paths))
+        self.assertTrue(any("unfinished" in field for field in truncated_paths))
+        self.assertTrue(any("error" in field for field in truncated_paths))
+        self.assertTrue(any("details" in field for field in truncated_paths))
+        self.assertLessEqual(summary["preview_budget"]["used_chars"], summary["preview_budget"]["max_chars"])
+        self.assertEqual(result_path.read_bytes(), before)
+        self.assertEqual(json.loads(result_path.read_bytes()), original)
+
+    def test_missing_and_invalid_result_remain_distinct(self):
+        helper = (
+            "import importlib.util, json; "
+            f"spec=importlib.util.spec_from_file_location('single_item', {str(SINGLE_ITEM)!r}); "
+            "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
+            f"print(json.dumps(module.result_summary(__import__('pathlib').Path({str(self.root / 'missing.json')!r}))))"
+        )
+        missing = subprocess.run([sys.executable, "-B", "-c", helper], capture_output=True, text=True, timeout=10)
+        self.assertEqual(json.loads(missing.stdout)["state"], "missing")
+        corrupt_path = self.root / "corrupt.json"
+        corrupt_path.write_text("{broken")
+        helper = helper.replace(str(self.root / "missing.json"), str(corrupt_path))
+        corrupt = subprocess.run([sys.executable, "-B", "-c", helper], capture_output=True, text=True, timeout=10)
+        self.assertEqual(json.loads(corrupt.stdout)["state"], "invalid_json")
+
+    def test_status_wait_exhaustion_then_reuses_same_job_and_stable_files(self):
+        directory = self.root / "wait-exhaustion"
+        run, initial, index = self.invoke_run(
+            directory, "bounded", [sys.executable, "-c", "import time; time.sleep(2); open('result.json','w').write('{\"status\":\"DONE\"}')"],
+            wait=0, timeout=5,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        job_id = initial["job_id"]
+        self.assertEqual(initial["status"], "RUNNING")
+        exhausted = self.invoke_status(index, job_id, wait=0.15)
+        self.assertEqual(exhausted.returncode, 0, exhausted.stderr)
+        waiting = json.loads(exhausted.stdout)
+        self.assertEqual(waiting["job_id"], job_id)
+        self.assertEqual(waiting["status"], "RUNNING")
+        self.assertTrue(waiting["wait"]["exhausted"])
+        self.assertGreaterEqual(waiting["wait"]["samples"], 1)
+        self.assertLessEqual(waiting["wait"]["elapsed_seconds"], 0.5)
+        completed = self.invoke_status(index, job_id, wait=4)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        final = json.loads(completed.stdout)
+        self.assertEqual(final["job_id"], job_id)
+        self.assertEqual(final["status"], "SUCCEEDED")
+        default_status = self.invoke_status(index, job_id)
+        self.assertEqual(default_status.returncode, 0, default_status.stderr)
+        self.assertEqual(json.loads(default_status.stdout)["wait"]["limit_seconds"], 0)
+        files_before = {path.relative_to(directory) for path in directory.rglob("*") if path.is_file()}
+        index_mtime = index.stat().st_mtime_ns
+        for _ in range(3):
+            repeated = self.invoke_status(index, job_id, wait=0.1)
+            self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        files_after = {path.relative_to(directory) for path in directory.rglob("*") if path.is_file()}
+        self.assertEqual(files_after, files_before)
+        self.assertEqual(index.stat().st_mtime_ns, index_mtime)
+        self.assertEqual(list(json.loads(index.read_text())["jobs"]), [job_id])
+
+    def test_status_wait_observes_failure_and_execution_timeout(self):
+        fail_dir = self.root / "status-failure"
+        run, failure, fail_index = self.invoke_run(
+            fail_dir, "failure", [sys.executable, "-c", "import time; time.sleep(.15); raise SystemExit(7)"],
+            wait=0, timeout=5,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        failed = self.invoke_status(fail_index, failure["job_id"], wait=4)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        failed_data = json.loads(failed.stdout)
+        self.assertEqual(failed_data["status"], "FAILED")
+        self.assertEqual(failed_data["exit_code"], 7)
+        self.assertIsNone(failed_data["job"]["error"])
+
+        timeout_dir = self.root / "status-timeout"
+        run, timed, timeout_index = self.invoke_run(
+            timeout_dir, "timeout", [sys.executable, "-c", "import time; time.sleep(5)"],
+            wait=0, timeout=0.25,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        timed_out = self.invoke_status(timeout_index, timed["job_id"], wait=4)
+        self.assertEqual(timed_out.returncode, 1, timed_out.stderr)
+        timeout_data = json.loads(timed_out.stdout)
+        self.assertEqual(timeout_data["status"], "TIMED_OUT")
+        self.assertEqual(timeout_data["job_id"], timed["job_id"])
+        self.assertIn("exit_code", timeout_data)
+        self.assertIn("error", timeout_data["job"])
+
+    def test_invalid_status_wait_is_rejected(self):
+        legacy, _, _ = self.invoke_run(
+            self.root / "legacy-wait", "legacy-wait", [sys.executable, "-c", "pass"], wait=61,
+        )
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        directory = self.root / "invalid-wait"
+        run, initial, index = self.invoke_run(
+            directory, "fast", [sys.executable, "-c", "pass"], wait=5,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for value in ("nan", "inf", "-0.1"):
+            with self.subTest(value=value):
+                rejected = self.invoke_status(index, initial["job_id"], wait=value)
+                self.assertEqual(rejected.returncode, 2)
+                self.assertIn("--wait", rejected.stderr)
 
     def test_two_isolated_jobs_report_success_and_nonzero_exit(self):
         first_dir = self.root / "isolation-one"

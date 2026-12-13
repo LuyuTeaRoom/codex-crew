@@ -70,7 +70,7 @@ def main() -> int:
             found = role_config_errors(data, name=role, model=model, effort=effort)
         errors.extend(f"{filename}: {item}" for item in found)
     if any(not set(route).issubset(GPT_ALLOWLIST) for route in TASK_ROUTES.values()):
-        errors.append("default routes must use the three default GPT models")
+        errors.append("default routes must use supported GPT models")
     if TASK_ROUTES["small"] != ("gpt-6-astra",):
         errors.append("legacy Astra simple-task route must stay with the parent")
     contract = (ROOT / "templates" / "long-horizon-contract.md").read_text()
