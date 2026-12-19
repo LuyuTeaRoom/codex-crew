@@ -41,8 +41,8 @@ class StartupTests(unittest.TestCase):
             self.assertFalse(policy.crew_start_allowed(model="gpt-6.1-sol", effort="low", source=source))
 
     def test_unknown_and_other_models_do_not_start(self):
-        for model, effort in ((None, "max"), ("gpt-6-sol", "xhigh"),
-                              ("gpt-6-luna", "max")):
+        for model, effort in ((None, "max"), ("gpt-unknown-sol", "xhigh"),
+                              ("vendor/gpt-6-luna", "max")):
             with self.subTest(model=model, effort=effort):
                 self.assertFalse(policy.crew_start_allowed(model=model, effort=effort, source="current_runtime"))
 
@@ -64,25 +64,22 @@ class StartupTests(unittest.TestCase):
             self.assertFalse(policy.crew_start_allowed(model=model, effort="max", source="historical_config"))
         self.assertFalse(policy.crew_start_allowed(model="gpt-6.2-luna", effort="max", source="current_runtime"))
 
-    def test_supported_routes_keep_the_current_coordinator_and_existing_workers(self):
-        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
-            sol = model == "gpt-6.2-sol"
-            expected = {
-                "small": (model,), "high_risk": (model,), "deterministic": (),
-                "bounded": ("gpt-6-luna", model) if sol else ("gpt-6-luna", "gpt-6.1-sol", model),
-                "batch": ("gpt-6-luna", model) if sol else ("gpt-6-luna", "gpt-6.1-sol", model),
-                "medium": (model,) if sol else ("gpt-6.1-sol", model),
-                "verification": (model,) if sol else ("gpt-6.1-sol", model),
-            }
-            for kind, route in expected.items():
+    def test_user_choice_does_not_change_auditor_or_promote_a_worker(self):
+        for model in policy.COORDINATOR_MODELS:
+            for kind in ("small", "high_risk", "medium"):
                 self.assertEqual(policy.dispatch_candidates(task_kind=kind,
-                    available_models=policy.GPT_ALLOWLIST, coordinator_model=model), route)
-            for stage in ("scope", "decision"):
+                    available_models=[model], coordinator_model=model), (model,))
+            for kind in ("bounded", "batch"):
+                self.assertEqual(policy.dispatch_candidates(task_kind=kind, available_models=policy.GPT_ALLOWLIST,
+                    coordinator_model=model), tuple(dict.fromkeys(("gpt-6-luna", model))))
+            for stage in ("scope", "decision", "implementation"):
                 self.assertEqual(policy.long_horizon_model(stage, coordinator_model=model), model)
             self.assertEqual(policy.long_horizon_model("bulk", coordinator_model=model), "gpt-6-luna")
-            for stage in ("implementation", "verification"):
-                self.assertEqual(policy.long_horizon_model(stage, coordinator_model=model),
-                                 model if sol else "gpt-6.1-sol")
+            self.assertEqual(policy.long_horizon_model("verification", coordinator_model=model), "gpt-6.3-astra")
+            self.assertEqual(policy.dispatch_candidates(task_kind="verification", available_models=policy.GPT_ALLOWLIST,
+                coordinator_model=model), ("gpt-6.3-astra",))
+            self.assertEqual(policy.dispatch_candidates(task_kind="verification", available_models=["gpt-6.2-sol"],
+                coordinator_model=model), ())
 
     def test_unknown_astra_and_unapproved_siblings_stay_out(self):
         for model in ("gpt-6.3-sol", "gpt-6.3-astra-preview", "gpt-6.3-luna"):
@@ -92,7 +89,11 @@ class StartupTests(unittest.TestCase):
                     policy.dispatch_candidates(task_kind="bounded", available_models=[model], coordinator_model=model)
 
     def test_deterministic_work_needs_no_model(self):
-        self.assertEqual(policy.dispatch_candidates(task_kind="deterministic", available_models=policy.GPT_ALLOWLIST), ())
+        def available_models():
+            self.fail("program-only work queried model availability")
+            yield
+
+        self.assertEqual(policy.dispatch_candidates(task_kind="deterministic", available_models=available_models()), ())
 
     def test_role_brief_uses_existing_schema(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -105,7 +106,7 @@ class StartupTests(unittest.TestCase):
 
     def test_bounded_escalation_respects_available_models(self):
         for available, expected in ((policy.GPT_ALLOWLIST, "gpt-6-luna"),
-                                    ({"gpt-6.1-sol", "gpt-6-astra"}, "gpt-6.1-sol")):
+                                    ({"gpt-6.1-sol", "gpt-6-astra"}, "gpt-6-astra")):
             self.assertEqual(policy.dispatch_candidates(task_kind="bounded", available_models=available)[0], expected)
 
 
@@ -153,19 +154,19 @@ class AvailabilityTests(unittest.TestCase):
 
 class RoutingTests(unittest.TestCase):
     def test_default_allowlist_and_candidate_order_exclude_legacy_models(self):
-        expected_allowlist = {"gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}
+        expected_allowlist = {"gpt-6-sol", "gpt-6.1-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"}
         self.assertEqual(policy.GPT_ALLOWLIST, expected_allowlist)
 
-        legacy_models = {"gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"}
+        legacy_models = {"gpt-5.5-luna", "gpt-5.6-terra", "gpt-5.6-sol"}
         available_models = expected_allowlist | legacy_models
         expected_routes = {
             "deterministic": (),
-            "bounded": ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"),
+            "bounded": ("gpt-6-luna", "gpt-6-astra"),
             "small": ("gpt-6-astra",),
             "high_risk": ("gpt-6-astra",),
-            "medium": ("gpt-6.1-sol", "gpt-6-astra"),
-            "verification": ("gpt-6.1-sol", "gpt-6-astra"),
-            "batch": ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"),
+            "medium": ("gpt-6-astra",),
+            "verification": ("gpt-6.3-astra",),
+            "batch": ("gpt-6-luna", "gpt-6-astra"),
         }
         self.assertEqual(policy.TASK_ROUTES, expected_routes)
         for task_kind, expected in expected_routes.items():
@@ -173,27 +174,19 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(policy.dispatch_candidates(task_kind=task_kind, available_models=available_models), expected)
                 self.assertEqual(policy.dispatch_candidates(task_kind=task_kind, available_models=legacy_models), ())
 
-    def test_sol_routes_use_current_parent_without_astra_fallback(self):
-        expected = {"deterministic": (), "bounded": ("gpt-6-luna", "gpt-6.1-sol"),
-                    "batch": ("gpt-6-luna", "gpt-6.1-sol"), "small": ("gpt-6.1-sol",),
-                    "medium": ("gpt-6.1-sol",), "verification": ("gpt-6.1-sol",),
-                    "high_risk": ("gpt-6.1-sol",)}
-        for kind, route in expected.items():
-            self.assertEqual(policy.dispatch_candidates(task_kind=kind, available_models=policy.GPT_ALLOWLIST,
-                                                       coordinator_model="gpt-6.1-sol"), route)
-            self.assertEqual(policy.dispatch_candidates(task_kind=kind, available_models={"gpt-6-astra"},
-                                                       coordinator_model="gpt-6.1-sol"), ())
-        for stage in policy.LONG_HORIZON_MODELS:
-            self.assertEqual(policy.long_horizon_model(stage, coordinator_model="gpt-6.1-sol"),
-                             "gpt-6-luna" if stage == "bulk" else "gpt-6.1-sol")
+    def test_audit_role_cannot_fall_back_to_sol_or_wrong_effort(self):
+        for role, model, effort in [("codex_sol_xhigh_worker", "gpt-6.1-sol", "xhigh"),
+                                    ("codex_astra_high_auditor", "gpt-6.2-sol", "xhigh"),
+                                    ("codex_astra_high_auditor", "gpt-6.3-astra", "xhigh")]:
+            self.assertFalse(policy.worker_allowed(role=role, model=model, effort=effort, available_models=[model]))
         with self.assertRaises(ValueError):
             policy.dispatch_candidates(task_kind="bounded", available_models=policy.GPT_ALLOWLIST,
-                                       coordinator_model="gpt-6-sol")
+                                       coordinator_model="vendor/gpt-6-sol")
 
     def test_unavailable_worker_paths_preserve_candidate_filtering(self):
         cases = (
             ("batch", {"gpt-6-luna", "gpt-6-astra"}, ("gpt-6-luna", "gpt-6-astra")),
-            ("batch", {"gpt-6.1-sol", "gpt-6-astra"}, ("gpt-6.1-sol", "gpt-6-astra")),
+            ("batch", {"gpt-6.1-sol", "gpt-6-astra"}, ("gpt-6-astra",)),
             ("medium", {"gpt-6-luna", "gpt-6-astra"}, ("gpt-6-astra",)),
             ("verification", {"gpt-6-luna"}, ()),
         )
@@ -206,8 +199,8 @@ class RoutingTests(unittest.TestCase):
             "scope": "gpt-6-astra",
             "decision": "gpt-6-astra",
             "bulk": "gpt-6-luna",
-            "implementation": "gpt-6.1-sol",
-            "verification": "gpt-6.1-sol",
+            "implementation": "gpt-6-astra",
+            "verification": "gpt-6.3-astra",
         }
         self.assertEqual(policy.LONG_HORIZON_MODELS, expected)
         for stage, model in expected.items():
@@ -216,9 +209,26 @@ class RoutingTests(unittest.TestCase):
 
     def test_nondefault_models_require_explicit_authorization(self):
         self.assertFalse(policy.external_model_allowed(model="deepseek/deepseek-v4-flash"))
-        self.assertTrue(policy.external_model_allowed(model="deepseek/deepseek-v4-flash", current_task_explicit_providers=["deepseek"]))
+        for model in ("deepseek/deepseek-v4-flash", "gemini-4-carbon-high", "gpt-unverified", "vendor/gpt-6-luna"):
+            grants = dict(current_task_explicit_providers=[model.split("/")[0]], current_task_explicit_models=[model])
+            self.assertFalse(policy.external_model_allowed(model=model, **grants))
+            for kind in policy.TASK_ROUTES:
+                self.assertEqual(policy.dispatch_candidates(task_kind=kind, available_models=[model], **grants), ())
         self.assertFalse(policy.external_model_allowed(model="gpt-5.3-codex-spark"))
         self.assertTrue(policy.external_model_allowed(model="gpt-5.3-codex-spark", current_task_explicit_models=["gpt-5.3-codex-spark"]))
+
+    def test_runtime_role_must_match_available_gpt_and_effort(self):
+        for role, model, effort in [("codex_luna_max_worker", "gpt-6-luna", "max"),
+                                    ("codex_astra_high_auditor", "gpt-6.3-astra", "high"),
+                                    ("codex_spark_worker", "gpt-5.3-codex-spark", "xhigh")]:
+            args = dict(role=role, model=model, effort=effort, available_models=[model])
+            self.assertEqual(policy.worker_allowed(**args), role != "codex_spark_worker")
+            args["current_task_explicit_models"] = [model]
+            self.assertTrue(policy.worker_allowed(**args))
+            for change in (dict(role="unknown"), dict(available_models=[]), dict(effort="low"),
+                           dict(available_models=model + "-unverified"),
+                           dict(model="gemini", available_models=["gemini"], current_task_explicit_models=["gemini"])):
+                self.assertFalse(policy.worker_allowed(**{**args, **change}))
 
     def test_dependent_or_overlapping_work_is_serial(self):
         self.assertFalse(policy.may_parallelize(independent=False, overlapping_writes=False))
@@ -243,21 +253,21 @@ class ConfigurationTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertTrue(role_config_errors({**data, key: value}, **expected))
 
-    def test_sol_role_is_gpt6_sol_xhigh(self):
-        with (ROOT / "templates/agent-sol.toml").open("rb") as stream:
+    def test_auditor_is_astra_63_high(self):
+        with (ROOT / "templates/agent-astra.toml").open("rb") as stream:
             data = tomllib.load(stream)
-        expected = dict(name="codex_sol_xhigh_worker", model="gpt-6.1-sol", effort="xhigh")
+        expected = dict(name="codex_astra_high_auditor", model="gpt-6.3-astra", effort="high")
         self.assertEqual(role_config_errors(data, **expected), [])
         for key, value in (("model", "gpt-6-luna"), ("model_reasoning_effort", "max")):
             with self.subTest(key=key):
                 self.assertTrue(role_config_errors({**data, key: value}, **expected))
 
     def test_role_templates_reject_unrequested_runtime_overrides(self):
-        with (ROOT / "templates/agent-sol.toml").open("rb") as stream:
+        with (ROOT / "templates/agent-astra.toml").open("rb") as stream:
             data = tomllib.load(stream)
         for key, value in (("approval_policy", "never"), ("sandbox_mode", "danger-full-access"), ("model_provider", "unapproved-provider")):
             with self.subTest(key=key):
-                self.assertTrue(role_config_errors({**data, key: value}, name="codex_sol_xhigh_worker", model="gpt-6.1-sol", effort="xhigh"))
+                self.assertTrue(role_config_errors({**data, key: value}, name="codex_astra_high_auditor", model="gpt-6.3-astra", effort="high"))
 
 
 class BriefTests(unittest.TestCase):

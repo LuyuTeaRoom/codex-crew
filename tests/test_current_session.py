@@ -50,7 +50,7 @@ class CurrentSessionTests(unittest.TestCase):
         self.assertEqual(result['source'], 'current_runtime')
 
     def test_partial_known_denial_cannot_be_overridden_by_fallback(self):
-        for runtime in ({"model": "gpt-6-sol"}, {"primary": False}):
+        for runtime in ({"model": "gpt-unknown-sol"}, {"primary": False}):
             with self.subTest(runtime=runtime):
                 result = resolve_settings(runtime=runtime, session_reader=self.session)
                 self.assertFalse(result['crew_start_allowed'])
@@ -86,7 +86,7 @@ class CurrentSessionTests(unittest.TestCase):
         self.assertEqual(result["source"], "current_runtime")
 
     def test_supported_primary_evidence_and_worker_rejection(self):
-        for model in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
+        for model in ("gpt-6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna"):
             for effort in (None, "low", "ultra"):
                 evidence = {"model": model, "effort": effort}
                 result = resolve_settings(runtime=evidence,
@@ -113,10 +113,10 @@ class CurrentSessionTests(unittest.TestCase):
         self.assertFalse(resolve_settings(primary=False, runtime={"model": "gpt-6.1-sol"})["crew_start_allowed"])
 
     def test_known_other_model_stops_resolution(self):
-        result = resolve_settings(runtime={'model': 'gpt-6-sol', 'effort': 'xhigh'},
+        result = resolve_settings(runtime={'model': 'gpt-unknown-sol', 'effort': 'xhigh'},
                                   user={'model': 'gpt-6-astra', 'effort': 'max'})
         self.assertFalse(result['crew_start_allowed'])
-        self.assertEqual(result['model'], 'gpt-6-sol')
+        self.assertEqual(result['model'], 'gpt-unknown-sol')
 
     def test_explicit_user_statement_when_session_unavailable(self):
         result = resolve_settings(session_reader=lambda: read_current_turn(self.home, 'missing'),

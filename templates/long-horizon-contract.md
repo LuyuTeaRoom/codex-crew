@@ -1,6 +1,6 @@
-# codex-crew 0.5.6 简报与验证记录
+# codex-crew 0.5.10 简报与验证记录
 
-本页供主协调者组装简报和核对交接。Worker 的必读格式使用 [Worker 短契约](worker-handoff.md)，无需加载本页的协调流程；Luna 交付的语义验收由 [Sol 审计](sol-audit.md)承担，审计规则不传给 Luna。
+本页供主协调者组装简报和核对交接。Worker 的必读格式使用 [Worker 短契约](worker-handoff.md)，无需加载本页的协调流程；Luna 交付的语义验收由 [Astra 审计](astra-audit.md)承担，审计规则不传给 Luna。
 
 只有需要委派或跨阶段交接时才创建简报。以下 JSON 是最小的尚未执行任务示例；空列表表示目前没有已知事实或验证结果，不代表检查通过。
 
@@ -71,9 +71,25 @@ python3 -B <skill目录>/scripts/policy_contract.py <brief.json> --base-dir <工
 
 默认上限是整个简报 12000 个 JSON 字符（非 token），同时检查原始文件和紧凑序列化后的内容，避免多余空白或转义放大实际交接。先缩小任务或改为引用；必要时说明理由并用 --max-chars 增大上限，不能截断约束或反复压缩到失真。Worker 摘要以 2000 字符为目标，是表达约定，不是原生输出硬限制。
 
+## 只读交接
+
+派工前在 decisions 写明允许的交接方式。只禁止修改业务文件时，在获准位置保存必要证据。禁止新增任何工作文件时，在内存保留原简报、回传与校验结果，用消息传原件，跳过文件生成和 `--assemble-result`。只有实际支持验收项的既有文件可以作为输入和证据。只有消息线索时，在 summary 保留发现和来源，缺证据的项填 BLOCKED 和原因，unfinished 写明缺口。部分有合格成果才用 PARTIAL。主模型可以独立核查并采纳发现，须说明交接缺口，不把这些发现复用为 Worker 的 PASS。
+
+在 Bash 或 zsh 中，`policy` 为 policy_contract.py 的完整路径，`workspace` 为工作目录，`brief_json` 和 `result_json` 为内存中的原始 JSON 字符串。分两次单独执行。进程替换通过两个独立管道传入，不把正文拼进命令或文件。只在支持文件描述符的环境使用。第一次校验通过后才派工，收到原件后再执行第二条。
+
+```bash
+python3 -B "$policy" <(printf '%s' "$brief_json") --base-dir "$workspace" || exit $?
+```
+
+```bash
+python3 -B "$policy" <(printf '%s' "$brief_json") --result <(printf '%s' "$result_json") --base-dir "$workspace" --audit-summary || exit $?
+```
+
+在 Python 进程内已有结构化原件时，派工前用 `validate_brief(brief, base_dir=workspace)`，交接用 `validate_result(result, brief=brief, base_dir=workspace)`。workspace 为 Path。非空错误列表须停止该分支并返回错误，命令行调用方以非零退出。原始 JSON 文本优先用以上管道路径，保留重复键与原始长度检查。
+
 ## 返回结果校验
 
-主协调者保留实际发送的原简报及其 brief_version；Worker 返回同一指纹，不得用自己的摘要、删减后的约束或修改后的验收替换它。返回沿用上述 artifact_index 和 validation 格式，顶层固定为：
+主协调者保留原简报与校验器返回的 brief_version（规范化 JSON 指纹，区别于原文件字节哈希）；Worker 返回同一指纹，不得用自己的摘要、删减后的约束或修改后的验收替换它。返回沿用上述 artifact_index 和 validation 格式，顶层固定为：
 
 ```json
 {
@@ -89,19 +105,25 @@ python3 -B <skill目录>/scripts/policy_contract.py <brief.json> --base-dir <工
 }
 ```
 
-每个原验收编号必须恰好出现一次。PASS/FAIL 检查还须记录非空 conditions；未执行项使用 NOT_RUN/BLOCKED 和 reason。整体 PASS 要求每项为 PASS 且 unfinished 为空；PARTIAL/FAIL/BLOCKED 必须说明未完成事项。实际修改和摘要仍需对照文件核实。
+每个原验收编号必须恰好出现一次。PASS/FAIL 检查还须在 conditions 记录非空 JSON 对象；未执行项使用 NOT_RUN/BLOCKED 和 reason。整体 PASS 要求每项为 PASS 且 unfinished 为空；PARTIAL/FAIL/BLOCKED 必须说明未完成事项。实际修改和摘要仍需对照文件核实。
 
-派工消息给出 Worker 短契约的本地路径、原简报路径、已校验的 brief_version、结果输出路径及实际校验命令，保证 fork_turns="none" 的 Worker 能取得返回契约。不要把指纹写回原简报，也不要仅给文件名而依赖父会话历史补全格式。详细构建报告、专项状态和排查过程另存为证据，由 artifact_index 引用；结果顶层不得换成自定义字段或自定义成功状态。
+文件交接时，派工消息给出 Worker 短契约的本地路径、原简报路径、已校验的 brief_version、结果输出路径及实际校验命令，保证 fork_turns="none" 的 Worker 能取得返回契约。不要把指纹写回原简报，也不要仅给文件名而依赖父会话历史补全格式。详细构建报告、专项状态和排查过程另存为证据，由 artifact_index 引用；结果顶层不得换成自定义字段或自定义成功状态。
 
 ```bash
-python3 -B <skill目录>/scripts/policy_contract.py <原brief.json> --result <result.json> --base-dir <工作区>
+python3 -B "$policy" "$brief" --result "$result" --base-dir "$workspace" --audit-summary || exit $?
 ```
 
-主协调者使用自己保存的原简报运行该命令。result_valid=true 只表示返回契约、覆盖和当前证据版本通过；还需核对证据是否支持原验收。task_completion_verified 仍为 false，有效的 PARTIAL/BLOCKED 也可退出 0。返回索引记录修改后的实际文件版本；不重新检查原简报中的修改前文件摘要。原简报的内容指纹则必须一致，执行时的 input_versions 不得改写以迎合新文件。
+在独立的非交互 shell 执行，brief 和 result 为原简报与结果文件路径。校验与其他业务命令分开运行，不能用最后一条命令的退出码代替校验结果。任一项不满足就暂停对应依赖，保留有效产物。
 
-Worker 用执行与计量指南中的 `--assemble-result` 一次生成并校验结果；沿用旧回传路径时才单独运行上面的 `--result`。主协调者收取后独立校验并保留回执，再按原验收核对关键证据。缺少这次返回校验时，不宣称已完成契约验收；结束 Worker 执行与接受其交接是两件事。校验输出可保存在交接旁，不要将会随结果变化的回执反向索引进同一结果造成循环依赖。
+1. 单独读取进程退出码和完整 JSON。非零、回执缺失或截断、result_valid 不为 true、brief_version 与派工指纹不符时，拒收该次交接。
+2. 核对 audit 的任务、修订、结果摘要和各项状态。不得把有效的 BLOCKED、PARTIAL、FAIL 或 NOT_RUN 当成通过。
+3. 主模型对照原件作出业务决定，完成必要审计后才放行。
 
-Luna 返回的内容须由 Sol 核对实际证据并形成审计结论，逐任务绑定原简报与当前结果文件摘要。使用主 Agent 现有任务记录或结果旁的审计文件，不在 Worker 结果中追加字段，也不要求 Luna 为 Sol 预写审计报告。只有受影响的缺陷条目与修复条件退回 Luna；没有需求变化时不重新注入完整历史或审计过程。
+result_valid=true 只表示返回契约、覆盖和当前证据版本通过；还需核对证据是否支持原验收。task_completion_verified 仍为 false，有效的 PARTIAL/BLOCKED 也可退出 0。返回索引记录修改后的实际文件版本；不重新检查原简报中的修改前文件摘要。原简报的内容指纹则必须一致，执行时的 input_versions 不得改写以迎合新文件。
+
+文件交接的 Worker 用执行与计量指南中的 `--assemble-result` 一次生成并校验结果；沿用旧回传路径时才单独运行上面的 `--result`。主协调者收取后独立校验并保留回执，再按原验收核对关键证据。缺少这次返回校验时，不宣称已完成契约验收；结束 Worker 执行与接受其交接是两件事。校验输出可保存在交接旁，不要将会随结果变化的回执反向索引进同一结果造成循环依赖。
+
+Luna 返回的内容须由独立审计者 核对实际证据并形成审计结论，逐任务绑定原简报与当前结果文件摘要。使用主 Agent 现有任务记录或结果旁的审计文件，不在 Worker 结果中追加字段，也不要求 Luna 为审计者 预写审计报告。只有受影响的缺陷条目与修复条件退回 Luna；没有需求变化时不重新注入完整历史或审计过程。
 
 拒收缺项、旧版本或缺证据的返回后，定向补齐受影响部分；先检查 Worker 已经产生的实际修改，按当前要求处理，不自动回滚、重派、重建或重测。仅修复交接格式时，保留原始报告和已有产物，继续使用实际发送的原简报及版本，不为了让旧结果通过而放宽验收。主协调者可以据现有证据整理结果，但须在 summary 或索引的修复说明中标明整理者、来源和实际检查范围。复用的历史构建/测试证据保留原执行条件，当前只读核对另记方法；不能把历史命令写成刚重新执行。校验器不执行测试、不撤销文件，也不拦截原生工具。
 

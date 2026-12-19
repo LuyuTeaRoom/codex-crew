@@ -190,6 +190,7 @@ def _new_turn(path: str, thread_id: str | None, turn_id: str, role: str) -> dict
         "started": False,
         "ended_at": None,
         "completion_kind": None,
+        "agent_waits": {},
         "native_records": {},
         "native_usage_found": False,
         "cumulative_events": [],
@@ -210,6 +211,7 @@ def _turn_source(bucket: dict, parse_errors: int) -> dict:
         "completion_kind": bucket["completion_kind"],
         "ended_at": bucket["ended_at"],
         "method": method,
+        "agent_waits": bucket["agent_waits"],
         "events": events,
         "event_count": len(events),
         "parse_errors": parse_errors,
@@ -314,6 +316,22 @@ def extract_rollout(path, *, thread_id=None, role="coordinator") -> list[dict]:
                 elif kind != "task_started" and not _end_event(kind or ""):
                     if _native_response_id(row) or kind == "token_count":
                         bucket["started"] = True
+
+                if row.get("type") == "response_item" and kind in ("function_call", "function_call_output"):
+                    payload = _payload(row)
+                    call_id = _text_id(payload.get("call_id"))
+                    waits = bucket["agent_waits"]
+                    if call_id and kind == "function_call" and payload.get("name") == "wait_agent":
+                        waits.setdefault(call_id, None)
+                    elif call_id in waits and kind == "function_call_output":
+                        output = payload.get("output")
+                        if isinstance(output, str):
+                            try:
+                                output = json.loads(output)
+                            except ValueError:
+                                output = None
+                        if isinstance(output, dict) and isinstance(output.get("timed_out"), bool):
+                            waits[call_id] = output["timed_out"]
 
                 response_id = _native_response_id(row)
                 candidates = _usage_candidates(row)
@@ -725,7 +743,20 @@ def build_report(raw_sources: list[dict]) -> dict:
             match["root_turn_id"] = base["root_turn_id"]
         match["role"] = base["role"]
         extracted_sources.append(match)
-    return build_report_from_extracted(extracted_sources)
+    report = build_report_from_extracted(extracted_sources)
+    # Count only observed coordinator calls. A retry with a new ID is a new wait.
+    waits = {}
+    for source in extracted_sources:
+        if source["role"] == "coordinator":
+            for call_id, outcome in source.get("agent_waits", {}).items():
+                key = (source["thread_id"], source["turn_id"], call_id)
+                if waits.get(key) is None:
+                    waits[key] = outcome
+    report["coordinator_waits"] = {
+        "observed": len(waits), "timed_out": sum(v is True for v in waits.values()),
+        "unknown_outcome": sum(v is None for v in waits.values()),
+    }
+    return report
 
 
 def main() -> int:
@@ -735,6 +766,8 @@ def main() -> int:
     parser.add_argument("--thread-id")
     parser.add_argument("--turn-id")
     parser.add_argument("--role", choices=sorted(ROLES))
+    parser.add_argument("--by-role-model", action="store_true",
+                        help="also print the report's per-role model totals without individual events")
     parser.add_argument("--output", required=True, help="report JSON output path")
     args = parser.parse_args()
     try:
@@ -742,7 +775,11 @@ def main() -> int:
         output = Path(args.output).expanduser().resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-        print(json.dumps({"output": str(output), "turn_state": report["turn_state"], "combined_usage": report["combined_usage"]}, ensure_ascii=False))
+        summary = {"output": str(output), "turn_state": report["turn_state"], "combined_usage": report["combined_usage"]}
+        if args.by_role_model:
+            summary["roles_by_model"] = report["roles_by_model"]
+            summary["coordinator_waits"] = report["coordinator_waits"]
+        print(json.dumps(summary, ensure_ascii=False))
         return 0
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

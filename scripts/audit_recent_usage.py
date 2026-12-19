@@ -18,6 +18,8 @@ import tempfile
 from copy import deepcopy
 from zoneinfo import ZoneInfo
 
+from policy_contract import WORKER_MODELS
+
 
 def date_window(start: str, end: str, zone: str) -> tuple[datetime, datetime]:
     tz = ZoneInfo(zone)
@@ -112,9 +114,12 @@ def prepare_rollout(entry: dict, output: Path, lower: datetime, upper: datetime)
     canonical = output / 'normalized' / (entry['id'] + '.jsonl')
     canonical.parent.mkdir(parents=True, exist_ok=True)
     active = None
+    pending_spawns = {}
     turns = {}
     source = parse_source(entry.get('source'))
-    session = {'thread_id': entry['id'], 'agent_role': entry.get('agent_role'), 'source': source}
+    spawn = source.get('subagent', {}).get('thread_spawn', {})
+    session = {'thread_id': entry['id'], 'agent_role': entry.get('agent_role') or spawn.get('agent_role'),
+               'parent_thread_id': spawn.get('parent_thread_id'), 'source': source}
     errors = 0
     bytes_read = 0
     prefix_limit = path.stat().st_size if path.suffix != '.zst' else None
@@ -156,6 +161,14 @@ def prepare_rollout(entry: dict, output: Path, lower: datetime, upper: datetime)
                     meta['first_user_text'] = text[:400]
             when = timestamp(row.get('timestamp'))
             in_window = when is not None and lower <= when < upper
+            # Prior dispatch evidence can identify a continuation. Never read future
+            # evidence into this window or save raw messages in the usage index.
+            if meta and when and when < upper and kind == 'response_item' and 'brief_version' in line:
+                if d.get('type') in ('function_call_output', 'custom_tool_call_output') or d.get('role') == 'assistant':
+                    for digest in re.findall(r'brief_version[^\w]{1,24}sha256:([0-9a-f]{64})\b', line):
+                        versions = meta.setdefault('brief_versions', [])
+                        if digest not in versions:
+                            versions.append(digest)
             if meta and in_window and kind == 'response_item':
                 if d.get('type') in {'function_call', 'custom_tool_call'}:
                     name = d.get('name', 'unknown')
@@ -166,15 +179,22 @@ def prepare_rollout(entry: dict, output: Path, lower: datetime, upper: datetime)
                     if re.search(r'codex-crew[/\\].{0,100}(?:SKILL\.md|policy_contract\.py|single_item\.py|templates[/\\])', args):
                         if len(meta['crew_tool_references']) < 5:
                             meta['crew_tool_references'].append({'line': number, 'tool': name})
-                    if 'spawn_agent' in name:
+                    if name.rsplit('__', 1)[-1].split('.')[-1] == 'spawn_agent':
+                        if d.get('call_id'):
+                            pending_spawns[d['call_id']] = meta
                         try:
                             call = json.loads(args)
                         except ValueError:
                             call = {}
-                        mode = call.get('fork_turns', 'unspecified')
+                        mode = str(call.get('fork_turns', 'unspecified')) if isinstance(call, dict) else 'unspecified'
                         meta['fork_modes'][mode] = meta['fork_modes'].get(mode, 0) + 1
                 elif d.get('type') in {'function_call_output', 'custom_tool_call_output'}:
                     raw = d.get('output')
+                    attempt = pending_spawns.pop(d.get('call_id'), None)
+                    if attempt is not None:
+                        outcome = parse_source(raw)
+                        if outcome.get('error') or outcome.get('status') in ('failed', 'error') or d.get('is_error') is True:
+                            attempt['failed_spawns'] = attempt.get('failed_spawns', 0) + 1
                     length = len(raw) if isinstance(raw, str) else len(json.dumps(raw, ensure_ascii=False))
                     meta['tool_output_characters'] += length
                     meta['large_tool_outputs'] += length > 10000
@@ -190,8 +210,9 @@ def prepare_rollout(entry: dict, output: Path, lower: datetime, upper: datetime)
                     if key in row:
                         compact[key] = row[key]
                 dest.write(json.dumps(compact, ensure_ascii=False) + '\n')
-            if meta and d.get('root_turn_id') and d['root_turn_id'] not in meta['root_turn_ids']:
-                meta['root_turn_ids'].append(d['root_turn_id'])
+            root = d.get('root_turn_id') or row.get('root_turn_id')
+            if meta and isinstance(root, str) and root and when and when < upper and root not in meta['root_turn_ids']:
+                meta['root_turn_ids'].append(root)
     return {'index': entry, 'session': session, 'canonical_path': str(canonical), 'turns': turns, 'parse_errors': errors, 'source_bytes_at_start': prefix_limit, 'canonical_bytes': canonical.stat().st_size}
 
 
@@ -207,12 +228,12 @@ def prepare(inventory: dict, output: Path, lower: datetime, upper: datetime) -> 
             failures.append({'path': entry['rollout_path'], 'error': str(error)})
         if (index + 1) % 20 == 0:
             print(json.dumps({'prepared': len(result), 'candidates': inventory['candidate_count']}, ensure_ascii=False), flush=True)
-    data = {'sources': result, 'failures': failures}
+    data = {'sources': result, 'failures': failures, 'brief_fingerprints_collected': True}
     write_json(output / 'prepared-index.json', data)
     return data
 
 
-CREW_ROLES = {'codex_luna_max_worker', 'codex_sol_xhigh_worker', 'codex_spark_worker'}
+CREW_ROLES = frozenset(WORKER_MODELS) | {"codex_sol_xhigh_worker"}  # historical usage only
 
 
 def is_auxiliary(session: dict) -> bool:
@@ -283,7 +304,7 @@ def aggregate(prepared: dict, inventory: dict, output: Path, lower: datetime, up
                     chosen.append(event)
             meta = prepared_source['turns'].get(source['turn_id'], {})
             started = timestamp(meta.get('started_at'))
-            if not chosen and not (started and lower <= started < upper and not source['events']):
+            if not chosen and not (started and lower <= started < upper) and not meta.get('tool_calls'):
                 continue
             filtered = dict(source, events=chosen, event_count=len(chosen), usage=add_usage(chosen))
             filtered['original_path'] = entry['rollout_path']
@@ -293,30 +314,49 @@ def aggregate(prepared: dict, inventory: dict, output: Path, lower: datetime, up
     write_json(output / 'usage.json', report)
     rates = rates_doc.get('rates', {})
     all_events, turns = [], []
-    crew_parent_ids = set()
-    for source in report['sources']:
-        meta = metadata[(source['thread_id'], source['turn_id'])]
-        if meta['session'].get('agent_role') in CREW_ROLES:
-            crew_parent_ids.update(e.get('root_turn_id') for e in source['events'] if e.get('root_turn_id'))
-            crew_parent_ids.update(meta['turn'].get('root_turn_ids', []))
-        if not is_auxiliary(meta['session']) and meta['turn'].get('crew_tool_references'):
-            if source['role'] == 'coordinator':
-                crew_parent_ids.add(source['turn_id'])
-            else:
-                crew_parent_ids.update(e.get('root_turn_id') for e in source['events'] if e.get('root_turn_id'))
+    # Match the thread as well as the turn. Neither proves business acceptance.
+    parents = {(p['index']['id'], tid): turn for p in prepared['sources']
+               if source_role(p['session']) == 'coordinator' and not is_auxiliary(p['session'])
+               for tid, turn in p['turns'].items()}
+    links = {}
+    crew_workers = set()
+    broad_roots = set()
+    for key, meta in metadata.items():
+        session, turn = meta['session'], meta['turn']
+        if is_auxiliary(session):
+            continue
+        if key in parents and turn.get('crew_tool_references'):
+            broad_roots.add(key)
+        roots = turn.get('root_turn_ids', [])
+        if not session.get('parent_thread_id') or len(roots) != 1:
+            continue
+        parent = (session['parent_thread_id'], roots[0])
+        links[key] = parent
+        if set(turn.get('brief_versions', ())).intersection(parents.get(parent, {}).get('brief_versions', ())):
+            crew_workers.add(key)
+        if key in crew_workers or session.get('agent_role') in CREW_ROLES or turn.get('crew_tool_references'):
+            broad_roots.add(parent)
+    linked_parents = set(links.values()) & parents.keys()
+    crew_parents = {links[key] for key in crew_workers}
     for source in report['sources']:
         meta = metadata[(source['thread_id'], source['turn_id'])]
         session, turn, entry = meta['session'], meta['turn'], meta['index']
         auxiliary = is_auxiliary(session)
         named_worker = session.get('agent_role') in CREW_ROLES
-        parent_linked = source['turn_id'] in crew_parent_ids
+        key = (source['thread_id'], source['turn_id'])
+        parent_linked = key in crew_parents
         tool_reference = bool(turn.get('crew_tool_references'))
-        roots_in_window = {e.get('root_turn_id') for e in source['events'] if e.get('root_turn_id')}
-        exact_member = parent_linked or bool(roots_in_window & crew_parent_ids)
+        exact_member = parent_linked or key in crew_workers
+        related = key in broad_roots or links.get(key) in broad_roots
         hint = (turn.get('first_user_text') or '')
         agent_path = session.get('agent_path') or ''
         purpose_review = source['role'] == 'worker' and bool(re.search(r'(?:review|audit|审查|审计)', agent_path, re.I) or re.search(r'(?:独立|只读|负责|职责|你是).{0,40}(?:审查|审计)|(?:review|audit).{0,30}(?:only|read)', hint, re.I))
         cohorts = ['system_auxiliary_observed'] if auxiliary else ['all_user_work']
+        if key in linked_parents:
+            cohorts.append('collaboration_parent_turns')
+        if key in links:
+            cohorts.append('collaboration_worker_turns')
+            cohorts.append('crew_confirmed_workers' if key in crew_workers else 'crew_unknown_workers')
         if named_worker and not auxiliary:
             cohorts.append('crew_named_workers')
         if parent_linked and not auxiliary:
@@ -325,11 +365,17 @@ def aggregate(prepared: dict, inventory: dict, output: Path, lower: datetime, up
             cohorts.append('crew_tool_path_turns')
         if exact_member and not auxiliary:
             cohorts.append('crew_exact_task_members')
-        if not auxiliary and (named_worker or exact_member or tool_reference):
+        if not auxiliary and (named_worker or related or tool_reference):
             cohorts.append('crew_related_union')
         start, end = timestamp(turn.get('started_at')), timestamp(turn.get('ended_at'))
         clipped = max(0, (min(end, upper) - max(start, lower)).total_seconds()) if start and end else None
         record = {'thread_id': source['thread_id'], 'turn_id': source['turn_id'], 'title': entry.get('title'), 'first_user_text': hint, 'agent_role': session.get('agent_role'), 'agent_path': agent_path, 'parent_thread_id': session.get('parent_thread_id'), 'role': source['role'], 'purpose': 'review_text_hint' if purpose_review else 'unclassified', 'purpose_evidence': 'agent path or first user request text; not inferred from model', 'cohorts': cohorts, 'turn_state': source['turn_state'], 'completion': turn.get('completion'), 'started_at': turn.get('started_at'), 'ended_at': turn.get('ended_at'), 'clipped_turn_seconds': clipped, 'tool_calls': turn.get('tool_calls', 0), 'large_tool_outputs': turn.get('large_tool_outputs', 0), 'tool_output_characters': turn.get('tool_output_characters', 0), 'crew_tool_references': turn.get('crew_tool_references', []), 'fork_modes': turn.get('fork_modes', {}), 'original_path': entry['rollout_path'], 'canonical_path': source['path'], **event_summary(source['events'], rates)}
+        record['spawn_attempts'] = sum(record['fork_modes'].values())
+        record['failed_spawns'] = turn.get('failed_spawns', 0)
+        record['acceptance'] = 'unknown'
+        if key in links:
+            record['linked_root_turn_id'] = links[key][1]
+            record['parent_in_window'] = links[key] in metadata if links[key] in parents else None
         turns.append(record)
         roots = turn.get('root_turn_ids', [])
         for event in source['events']:
@@ -337,7 +383,10 @@ def aggregate(prepared: dict, inventory: dict, output: Path, lower: datetime, up
             e['root_group_id'] = event.get('root_turn_id') or (source['turn_id'] if source['role'] == 'coordinator' else roots[0] if len(roots) == 1 else 'unlinked:' + source['turn_id'])
             all_events.append(e)
     scopes = {}
-    for cohort in ['all_user_work', 'crew_related_union', 'crew_named_workers', 'crew_linked_parent_turns', 'crew_tool_path_turns', 'crew_exact_task_members', 'system_auxiliary_observed']:
+    for cohort in ['collaboration_parent_turns', 'collaboration_worker_turns', 'crew_confirmed_workers',
+                   'crew_unknown_workers', 'all_user_work', 'crew_related_union', 'crew_named_workers',
+                   'crew_linked_parent_turns', 'crew_tool_path_turns', 'crew_exact_task_members',
+                   'system_auxiliary_observed']:
         events = [e for e in all_events if cohort in e['cohorts']]
         rows = [t for t in turns if cohort in t['cohorts']]
         scopes[cohort] = {'summary': event_summary(events, rates), 'turn_count': len(rows), 'thread_count': len({t['thread_id'] for t in rows}), 'unmetered_turns': sum(not t['event_count'] for t in rows), 'turn_states': dict(Counter(t['turn_state'] for t in rows)), 'models': group_events(events, lambda e: e.get('model') or 'unknown', rates), 'model_efforts': group_events(events, lambda e: (e.get('model') or 'unknown') + '/' + (e.get('effort') or 'unknown'), rates), 'roles': group_events(events, lambda e: e['role'], rates), 'purposes': group_events(events, lambda e: e['purpose'], rates), 'daily': group_events(events, lambda e: timestamp(e['timestamp']).astimezone(ZoneInfo(zone)).date().isoformat(), rates)}
@@ -346,7 +395,24 @@ def aggregate(prepared: dict, inventory: dict, output: Path, lower: datetime, up
         members = [e for e in all_events if 'crew_related_union' in e['cohorts'] and e['root_group_id'] == root]
         task['roles'] = group_events(members, lambda e: e['role'], rates)
         task['turns'] = sorted({(e['thread_id'], e['turn_id']) for e in members})
-    findings = {'window': {key: inventory[key] for key in ['start_inclusive_utc', 'end_exclusive_utc']}, 'timezone': zone, 'coverage': {'candidate_threads': inventory['candidate_count'], 'available_sources': len(prepared['sources']), 'missing_paths': inventory['missing_paths'], 'preparation_failures': prepared['failures'], 'meter_failures': meter_failures, 'parse_errors': sum(p['parse_errors'] for p in prepared['sources']), 'undated_usage_records_excluded': undated, 'included_turns': len(turns), 'native_deduplication': report.get('deduplication'), 'empty_usage_turns': sum(not t['event_count'] for t in turns)}, 'cohort_definitions': {'all_user_work': 'root chats and spawned workers; system auxiliary sources separately observed', 'crew_named_workers': 'session/index explicitly names one of shipped crew roles; does not prove skill workflow acceptance', 'crew_linked_parent_turns': 'native root_turn_id links a named crew worker to this coordinator turn', 'crew_tool_path_turns': 'actual tool-call text references a crew skill/contract/executor path; reference is not proof of call success', 'crew_exact_task_members': 'parent turns and all workers linked by native root_turn_id, including default/custom roles', 'crew_related_union': 'deduplicated union of named workers, tool-path turns and exact root-linked task members', 'system_auxiliary_observed': 'subagent.other source, including safety helpers; excluded from user-task cost estimates'}, 'cost_basis': rates_doc, 'scopes': scopes, 'crew_root_tasks': tasks}
+    findings = {'window': {key: inventory[key] for key in ['start_inclusive_utc', 'end_exclusive_utc']}, 'timezone': zone, 'coverage': {'candidate_threads': inventory['candidate_count'], 'available_sources': len(prepared['sources']), 'missing_paths': inventory['missing_paths'], 'preparation_failures': prepared['failures'], 'meter_failures': meter_failures, 'parse_errors': sum(p['parse_errors'] for p in prepared['sources']), 'undated_usage_records_excluded': undated, 'included_turns': len(turns), 'native_deduplication': report.get('deduplication'), 'empty_usage_turns': sum(not t['event_count'] for t in turns)}, 'cohort_definitions': {'all_user_work': 'root chats and spawned workers; system auxiliary sources separately observed', 'crew_named_workers': 'session/index explicitly names one of shipped crew roles; does not prove skill workflow acceptance', 'crew_linked_parent_turns': 'in-window coordinators of fingerprint-matched workers', 'crew_tool_path_turns': 'actual tool-call text references a crew skill/contract/executor path; reference is not proof of call success', 'crew_exact_task_members': 'confirmed crew workers and their in-window parent turns', 'crew_related_union': 'broad reference set incl. named roles, path hits and their linked tasks, not a dispatch count', 'system_auxiliary_observed': 'subagent.other source, including safety helpers; excluded from user-task cost estimates'}, 'cost_basis': rates_doc, 'scopes': scopes, 'crew_root_tasks': tasks}
+    findings['cohort_definitions'].update(
+        collaboration_parent_turns='active parent turns linked by thread and native root turn, regardless of crew',
+        collaboration_worker_turns='active worker turns with a parent thread and one native root ID, including continuations',
+        crew_confirmed_workers='linked workers sharing a brief fingerprint with the parent, not proof of acceptance',
+        crew_unknown_workers='linked workers without a matching fingerprint')
+    findings['coverage']['brief_fingerprints_collected'] = prepared.get('brief_fingerprints_collected', False)
+    findings['collaboration'] = {
+        'parent_turns': len(linked_parents & metadata.keys()),
+        'roots_outside_window': len(linked_parents - metadata.keys()),
+        'roots_not_observed': len(set(links.values()) - parents.keys()),
+        'worker_threads': len({thread for thread, turn in links}),
+        'worker_turns': len(links),
+        'crew_worker_turns': len(crew_workers),
+        'unknown_worker_turns': len(links) - len(crew_workers),
+        'failed_spawns': sum(t['failed_spawns'] for t in turns if 'all_user_work' in t['cohorts']),
+        'spawn_attempts': sum(t['spawn_attempts'] for t in turns if 'all_user_work' in t['cohorts']),
+    }
     write_json(output / 'audit-summary.json', findings)
     with (output / 'turns.jsonl').open('w') as stream:
         for record in turns:
@@ -382,7 +448,7 @@ def main() -> int:
         return 0
     rates_doc = validate_rates(json.loads(args.rates_json.read_text())) if args.rates_json else {'rates': {}, 'note': 'no rates supplied; token attribution only'}
     findings = aggregate(prepared, inventory, args.output_dir, lower, upper, rates_doc, args.timezone)
-    print(json.dumps({'output_dir': str(args.output_dir), 'coverage': {key: value for key, value in findings['coverage'].items() if key not in ['native_deduplication', 'missing_paths']}, 'crew_models': findings['scopes']['crew_related_union']['models']}, ensure_ascii=False))
+    print(json.dumps({'output_dir': str(args.output_dir), 'coverage': {key: value for key, value in findings['coverage'].items() if key not in ['native_deduplication', 'missing_paths']}, 'collaboration': findings['collaboration'], 'crew_models': findings['scopes']['crew_related_union']['models']}, ensure_ascii=False))
     return 0
 
 

@@ -103,6 +103,85 @@ class UsageAuditTests(unittest.TestCase):
                 audit.validate_rates({'rates':{'model':values}})
         self.assertEqual(audit.validate_rates({'rates':{'model':[0,0,0]}})['rates']['model'],[0,0,0])
 
+    def audit_logs(self, logs):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        lower, upper = audit.date_window('2026-11-16', '2026-11-16', 'Asia/Shanghai')
+        prepared = []
+        for thread, rows in logs.items():
+            path = root / (thread + '.jsonl')
+            put(path, rows)
+            prepared.append(audit.prepare_rollout({'id': thread, 'rollout_path': str(path)}, root, lower, upper))
+        inventory = dict(candidate_count=len(logs), missing_paths=[], start_inclusive_utc=lower.isoformat(),
+                         end_exclusive_utc=upper.isoformat())
+        report = audit.aggregate(dict(sources=prepared, failures=[]), inventory, root, lower, upper,
+                                 {'rates': {}}, 'Asia/Shanghai')
+        return report, list(map(json.loads, (root / 'turns.jsonl').read_text().splitlines()))
+
+    def test_reference_and_failed_spawn_are_not_dispatches(self):
+        report, turns = self.audit_logs({'parent': [
+            row('event_msg', dict(type='task_started', turn_id='read')),
+            row('response_item', dict(type='custom_tool_call', name='exec', input='cat codex-crew/SKILL.md')),
+            row('event_msg', dict(type='task_started', turn_id='attempt')),
+            row('response_item', dict(type='function_call', name='spawn_agent', call_id='try1', arguments='{}')),
+            row('response_item', dict(type='function_call_output', call_id='try1', output=json.dumps({'error':'failed'}))),
+        ]})
+        self.assertEqual(report['collaboration']['parent_turns'], 0)
+        self.assertEqual(report['collaboration']['spawn_attempts'], 1)
+        self.assertEqual(report['collaboration']['failed_spawns'], 1)
+        self.assertEqual(report['scopes']['crew_linked_parent_turns']['turn_count'], 0)
+        self.assertEqual(report['scopes']['crew_related_union']['turn_count'], 1)
+        self.assertEqual(len(turns), 2)
+
+    def test_custom_worker_and_same_name_unrelated_worker_are_distinct(self):
+        version = json.dumps({'brief_version': 'sha256:' + 'a'*64})
+        logs = {'p': [row('event_msg', dict(type='task_started', turn_id='root')),
+                      row('response_item', dict(type='function_call_output', output=version))]}
+        for thread, parent, role, evidence in [('custom','p',None,version),
+                                               ('unrelated','p','codex_luna_max_worker',''),
+                                               ('mismatch','wrong',None,version)]:
+            spawn = dict(parent_thread_id=parent,agent_role=role)
+            logs[thread] = [row('session_meta', dict(id=thread,source={'subagent':{'thread_spawn':spawn}})),
+                            row('event_msg', dict(type='task_started', turn_id=thread, root_turn_id='root')),
+                            row('response_item', dict(type='function_call_output', output=evidence))]
+        report, turns = self.audit_logs(logs)
+        self.assertEqual(report['collaboration']['crew_worker_turns'], 1)
+        self.assertEqual(report['collaboration']['roots_not_observed'], 1)
+        self.assertEqual(report['collaboration']['unknown_worker_turns'], 2)
+        self.assertEqual(report['scopes']['crew_exact_task_members']['unmetered_turns'], 2)
+        self.assertEqual({t['thread_id'] for t in turns if 'crew_exact_task_members' in t['cohorts']}, {'p','custom'})
+        self.assertEqual({t['acceptance'] for t in turns}, {'unknown'})
+
+    def test_old_and_new_auditors_are_historical_hints_not_proof(self):
+        for role in ("codex_sol_xhigh_worker", "codex_astra_high_auditor"):
+            spawn = dict(parent_thread_id="p", agent_role=role)
+            report, _ = self.audit_logs({
+                "p": [row("event_msg", dict(type="task_started", turn_id="root"))],
+                "a": [row("session_meta", dict(id="a", source={"subagent":{"thread_spawn":spawn}})),
+                      row("event_msg", dict(type="task_started", turn_id="check", root_turn_id="root"))],
+            })
+            self.assertEqual(report["scopes"]["crew_related_union"]["turn_count"], 2)
+            self.assertEqual(report["collaboration"]["crew_worker_turns"], 0)
+
+    def test_continuation_does_not_recount_parent_or_new_spawn(self):
+        before = '2026-11-12T00:00:00Z'
+        spawn = {'subagent':{'thread_spawn':dict(parent_thread_id='p')}}
+        proof = dict(type='function_call_output', output=json.dumps({'brief_version':'sha256:'+'a'*64}))
+        logs = {'p': [row('event_msg', dict(type='task_started', turn_id='root'), before),
+                      row('response_item', proof, before)],
+                'w': [row('session_meta', dict(id='w',source=spawn), before)]}
+        for tid in ['follow1','follow2']:
+            logs['w'].extend([row('event_msg',dict(type='task_started',turn_id=tid,root_turn_id='root')),
+                              row('response_item',proof)])
+        report, turns = self.audit_logs(logs)
+        self.assertEqual(report['collaboration']['roots_outside_window'], 1)
+        self.assertEqual(report['collaboration']['parent_turns'], 0)
+        self.assertEqual(report['collaboration']['worker_threads'], 1)
+        self.assertEqual(report['collaboration']['crew_worker_turns'], 2)
+        self.assertEqual(report['collaboration']['spawn_attempts'], 0)
+        self.assertEqual([t['parent_in_window'] for t in turns], [False, False])
+
     def test_window_filter_parent_link_and_system_exclusion_in_real_aggregation(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);lower,upper=audit.date_window('2026-11-16','2026-11-29','Asia/Shanghai')

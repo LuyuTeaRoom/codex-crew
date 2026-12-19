@@ -255,6 +255,8 @@ def refresh_job(manager: Path, index: Path, job_id: str) -> tuple[dict, dict]:
     if record is None:
         raise ValueError(f"job id is not present in this index: {job_id}")
     job = manager_call(manager, "status", job_id)
+    if job.get("id", job_id) != job_id or any(job.get(k) != record[k] for k in ("task", "turn")):
+        raise ValueError("manager job identity differs from index")
     metadata_path = Path(job["metadata_path"])
     metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
     log_path = Path(job["log_path"])
@@ -273,6 +275,7 @@ def refresh_job(manager: Path, index: Path, job_id: str) -> tuple[dict, dict]:
         "error": job.get("error"),
         "log_path": str(log_path),
     }
+    record["metadata_path"] = str(metadata_path)
     record.update(current)
     update_index(index, job_id, record)
     return current, record
@@ -280,7 +283,7 @@ def refresh_job(manager: Path, index: Path, job_id: str) -> tuple[dict, dict]:
 
 def _format_snapshot(index: Path, job_id: str, current: dict, record: dict, *, wait: dict | None = None) -> dict:
     status = current["status"]
-    assessment = "RUNNING" if status not in {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "OWNER_EXITED", "START_FAILED"} else (
+    assessment = "RUNNING" if status not in {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "OWNER_EXITED", "START_FAILED", "CLEANUP_FAILED"} else (
         "PROCESS_SUCCEEDED" if status == "SUCCEEDED" and current["exit_code"] == 0 else "PROCESS_FAILED"
     )
     log_path = Path(current["log_path"])
@@ -310,20 +313,29 @@ def wait_for_job(manager: Path, index: Path, job_id: str, wait_seconds: float) -
     validate_wait(wait_seconds)
     started = time.monotonic()
     deadline = started + wait_seconds
-    samples = 0
-    while True:
+    current, record = refresh_job(manager, index, job_id)
+    samples = queries = 1
+    # The manager owns the job. Its local file only signals when to ask again.
+    while current["status"] in ("STARTING", "RUNNING") and time.monotonic() < deadline:
+        next_check = min(deadline, time.monotonic() + 5)
+        while time.monotonic() < next_check:
+            time.sleep(max(0, min(0.2, next_check - time.monotonic())))
+            samples += 1
+            try:
+                hint = json.loads(Path(record["metadata_path"]).read_text())
+            except (OSError, ValueError, TypeError, KeyError):
+                break
+            if not isinstance(hint, dict) or hint.get("id") != job_id or hint.get("status") != "RUNNING":
+                break
         current, record = refresh_job(manager, index, job_id)
-        samples += 1
-        remaining = deadline - time.monotonic()
-        if current["status"] != "RUNNING" or remaining <= 0:
-            break
-        time.sleep(min(0.2, remaining))
+        queries += 1
     elapsed = time.monotonic() - started
     wait = {
         "limit_seconds": wait_seconds,
         "samples": samples,
+        "manager_queries": queries,
         "elapsed_seconds": round(elapsed, 3),
-        "exhausted": current["status"] == "RUNNING" and elapsed >= wait_seconds,
+        "exhausted": current["status"] in ("STARTING", "RUNNING") and elapsed >= wait_seconds,
     }
     return _format_snapshot(index, job_id, current, record, wait=wait)
 

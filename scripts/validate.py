@@ -7,13 +7,13 @@ from pathlib import Path
 import re
 import tomllib
 
-from policy_contract import GPT_ALLOWLIST, TASK_ROUTES, validate_brief
+from policy_contract import GPT_ALLOWLIST, TASK_ROUTES, WORKER_MODELS, validate_brief
 
 ROOT = Path(__file__).resolve().parent.parent
 ROLE_CONFIGS = {
-    "agent-luna.toml": ("codex_luna_max_worker", "gpt-6-luna", "max"),
-    "agent-sol.toml": ("codex_sol_xhigh_worker", "gpt-6.1-sol", "xhigh"),
-    "agent-spark.toml": ("codex_spark_worker", "gpt-5.3-codex-spark", "xhigh"),
+    "agent-luna.toml": "codex_luna_max_worker",
+    "agent-astra.toml": "codex_astra_high_auditor",
+    "agent-spark.toml": "codex_spark_worker",
 }
 
 
@@ -66,7 +66,8 @@ def main() -> int:
         if filename == "project-config.toml":
             found = project_config_errors(data)
         else:
-            role, model, effort = ROLE_CONFIGS[filename]
+            role = ROLE_CONFIGS[filename]
+            model, effort = WORKER_MODELS[role]
             found = role_config_errors(data, name=role, model=model, effort=effort)
         errors.extend(f"{filename}: {item}" for item in found)
     if any(not set(route).issubset(GPT_ALLOWLIST) for route in TASK_ROUTES.values()):

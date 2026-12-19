@@ -39,6 +39,33 @@ def write_jsonl(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
+class ManifestTests(unittest.TestCase):
+    def test_accepted_baseline_is_required_and_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "tree"
+            root.mkdir()
+            (root / "changed").write_text("old")
+            (root / "removed").write_text("delete")
+            (root / "outside").symlink_to(Path(temp), target_is_directory=True)
+            base, diff = Path(temp) / "base.json", Path(temp) / "diff.json"
+            command = [sys.executable, "-B", str(ROOT / "scripts/file_manifest.py"), str(root), "--output"]
+            receipt = json.loads(subprocess.check_output([*command, base]))
+            self.assertEqual(receipt["files"], 2)
+            self.assertEqual(receipt["sha256"], hashlib.sha256(base.read_bytes()).hexdigest())
+            (root / "changed").write_text("new")
+            (root / "removed").unlink()
+            (root / "added").write_text("extra")
+            compare = [*command, diff, "--baseline", base, "--sha256"]
+            self.assertNotEqual(subprocess.run([*compare, "0" * 64], capture_output=True).returncode, 0)
+            self.assertFalse(diff.exists())
+            subprocess.check_output([*compare, receipt["sha256"]])
+            self.assertEqual(json.loads(diff.read_bytes()), {
+                "added": ["added"], "removed": ["removed"], "modified": ["changed"]})
+            for bad in (base, root / "inside"):
+                self.assertNotEqual(subprocess.run([*command, bad], capture_output=True).returncode, 0)
+            self.assertEqual(hashlib.sha256(base.read_bytes()).hexdigest(), receipt["sha256"])
+
+
 class MeasureUsageTests(unittest.TestCase):
     def test_response_ids_dedupe_retries_keep_role_split_and_missing_usage_unknown(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -52,6 +79,13 @@ class MeasureUsageTests(unittest.TestCase):
                      "reasoning_output_tokens": 1, "total_tokens": 16}
             write_jsonl(coordinator, [
                 event("task_started", "turn-a"),
+                *[{"type": "response_item", "payload": {
+                    "type": "function_call", "name": "wait_agent", "call_id": call}}
+                  for call in ("first", "first", "second", "open")],
+                {"type": "response_item", "payload": {
+                    "type": "function_call_output", "call_id": "first", "output": '{"timed_out":true}'}},
+                {"type": "response_item", "payload": {
+                    "type": "function_call_output", "call_id": "second", "output": '{"timed_out":false}'}},
                 {"timestamp": "2026-11-17T00:00:01Z", "type": "response_item", "payload": {
                     "type": "message", "turn_id": "turn-a", "response_id": "resp-1", "usage": first}},
                 {"timestamp": "2026-11-17T00:00:02Z", "type": "response_item", "payload": {
@@ -62,6 +96,8 @@ class MeasureUsageTests(unittest.TestCase):
             ])
             write_jsonl(worker, [
                 event("task_started", "turn-b"),
+                {"type": "response_item", "payload": {
+                    "type": "function_call", "name": "wait_agent", "call_id": "worker-wait"}},
                 {"timestamp": "2026-11-17T00:00:05Z", "type": "response_item", "payload": {
                     "type": "message", "turn_id": "turn-b", "response_id": "resp-1", "usage": first}},
                 {"timestamp": "2026-11-17T00:00:06Z", "type": "response_item", "payload": {
@@ -84,11 +120,16 @@ class MeasureUsageTests(unittest.TestCase):
             ]}))
             output = directory / "report.json"
             run = subprocess.run(
-                [sys.executable, "-B", str(MEASURE_USAGE), "--source-json", str(source_file), "--output", str(output)],
+                [sys.executable, "-B", str(MEASURE_USAGE), "--source-json", str(source_file),
+                 "--output", str(output), "--by-role-model"],
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(run.returncode, 0, run.stderr)
             report = json.loads(output.read_text())
+            summary = json.loads(run.stdout)
+            self.assertEqual(summary["roles_by_model"], report["roles_by_model"])
+            self.assertNotIn("sources", summary)
+            self.assertEqual(summary["coordinator_waits"], {"observed": 3, "timed_out": 1, "unknown_outcome": 1})
             self.assertEqual(report["turn_state"], "complete")
             self.assertEqual(report["roles"]["coordinator"]["turn_state"], "complete")
             self.assertEqual(report["roles"]["worker"]["turn_state"], "complete")
@@ -347,6 +388,8 @@ class SingleItemTests(unittest.TestCase):
         final = json.loads(completed.stdout)
         self.assertEqual(final["job_id"], job_id)
         self.assertEqual(final["status"], "SUCCEEDED")
+        self.assertLess(final["wait"]["manager_queries"], final["wait"]["samples"])
+        self.assertEqual(final["wait"]["manager_queries"], 2)
         default_status = self.invoke_status(index, job_id)
         self.assertEqual(default_status.returncode, 0, default_status.stderr)
         self.assertEqual(json.loads(default_status.stdout)["wait"]["limit_seconds"], 0)

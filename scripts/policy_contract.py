@@ -19,9 +19,18 @@ from tempfile import NamedTemporaryFile
 from typing import Iterable
 
 
-SOL_COORDINATORS = frozenset({"gpt-6.1-sol", "gpt-6.2-sol"})
-COORDINATOR_MODELS = SOL_COORDINATORS | frozenset({"gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"})
-GPT_ALLOWLIST = COORDINATOR_MODELS | frozenset({"gpt-6-luna"})
+# Current native GPT primary selections. A worker still cannot start a crew.
+COORDINATOR_MODELS = frozenset({
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+    "gpt-6-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna",
+})
+GPT_ALLOWLIST = COORDINATOR_MODELS
+AUDITOR = ("gpt-6.3-astra", "high")
+WORKER_MODELS = {
+    "codex_luna_max_worker": ("gpt-6-luna", "max"),
+    "codex_astra_high_auditor": AUDITOR,
+    "codex_spark_worker": ("gpt-5.3-codex-spark", "xhigh"),
+}
 AVAILABILITY_CLASSES = frozenset(
     {
         "QUOTA_EXHAUSTED",
@@ -34,22 +43,21 @@ AVAILABILITY_CLASSES = frozenset(
         "TASK_FAILURE",
     }
 )
-# Ordered alternatives, not a mandatory multi-model pipeline. Astra entries
-# are replaced by coordinator_model; never spawn a fixed-effort coordinator.
+# gpt-6-astra is the legacy slot for the current primary, never an auditor.
 TASK_ROUTES = {
-    "deterministic": (),  # use a program; no model dispatch
-    "bounded": ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"),
+    "deterministic": (),
+    "bounded": ("gpt-6-luna", "gpt-6-astra"),
     "small": ("gpt-6-astra",),
-    "medium": ("gpt-6.1-sol", "gpt-6-astra"),
-    "batch": ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"),
-    "verification": ("gpt-6.1-sol", "gpt-6-astra"),
+    "medium": ("gpt-6-astra",),
+    "batch": ("gpt-6-luna", "gpt-6-astra"),
+    "verification": (AUDITOR[0],),
     "high_risk": ("gpt-6-astra",),
 }
 LONG_HORIZON_MODELS = {
     "scope": "gpt-6-astra",
     "bulk": "gpt-6-luna",
-    "implementation": "gpt-6.1-sol",
-    "verification": "gpt-6.1-sol",
+    "implementation": "gpt-6-astra",
+    "verification": AUDITOR[0],
     "decision": "gpt-6-astra",
 }
 HANDOFF_PACKET_FIELDS = frozenset(
@@ -134,11 +142,18 @@ def clear_unavailable_cache(*, user_reported_upgrade_or_reset: bool, cache: dict
 
 
 def external_model_allowed(*, model: str, current_task_explicit_models: Iterable[str] = (), current_task_explicit_providers: Iterable[str] = ()) -> bool:
-    """External authorization must be explicit and limited to the current task."""
-    if model in GPT_ALLOWLIST:
-        return True
-    provider = model.split("/", 1)[0] if "/" in model else ""
-    return model in set(current_task_explicit_models) or provider in set(current_task_explicit_providers)
+    """Policy only. Provider grants cannot extend Codex's supported GPT roles."""
+    return model in GPT_ALLOWLIST or (
+        model == "gpt-5.3-codex-spark" and model in set(current_task_explicit_models)
+    )
+
+
+def worker_allowed(*, role: str, model: str, effort: str, available_models: Iterable[str],
+                   current_task_explicit_models: Iterable[str] = ()) -> bool:
+    """Check a resolved Codex role against the current runtime, never infer availability."""
+    return (WORKER_MODELS.get(role) == (model, effort)
+            and model in set(available_models)
+            and external_model_allowed(model=model, current_task_explicit_models=current_task_explicit_models))
 
 
 def dispatch_candidates(*, task_kind: str, available_models: Iterable[str], coordinator_model: str = "gpt-6-astra", current_task_explicit_models: Iterable[str] = (), current_task_explicit_providers: Iterable[str] = ()) -> tuple[str, ...]:
@@ -147,15 +162,16 @@ def dispatch_candidates(*, task_kind: str, available_models: Iterable[str], coor
     This helper does not probe models, enforce the startup gate, or decide when to retry or escalate.
     Caller must check crew_start_allowed before delegation. deterministic means use a program;
     bounded applies to investigation, implementation or review, not a fixed role.
-    Pass the verified coordinator_model. Its entry means inline work at the user's
-    effort, not a worker spawn. Independent review still needs a separate context.
+    Pass the verified coordinator_model. Verification always requires the separate
+    codex_astra_high_auditor role, even for an identical primary model.
     """
     if task_kind not in TASK_ROUTES:
         raise ValueError(f"unknown task kind: {task_kind}")
     if coordinator_model not in COORDINATOR_MODELS:
         raise ValueError(f"unsupported coordinator: {coordinator_model}")
-    routes = dict.fromkeys(coordinator_model if (model == "gpt-6-astra"
-                                                   or model == "gpt-6.1-sol" and coordinator_model in SOL_COORDINATORS) else model
+    if not TASK_ROUTES[task_kind]:
+        return ()  # Program-only work must not enumerate model availability.
+    routes = dict.fromkeys(coordinator_model if model == "gpt-6-astra" else model
                            for model in TASK_ROUTES[task_kind])
     available = set(available_models)
     return tuple(
@@ -176,8 +192,7 @@ def long_horizon_model(stage: str, *, coordinator_model: str = "gpt-6-astra") ->
         raise ValueError(f"unsupported coordinator: {coordinator_model}")
     try:
         model = LONG_HORIZON_MODELS[stage]
-        return coordinator_model if (model == "gpt-6-astra"
-                                                   or model == "gpt-6.1-sol" and coordinator_model in SOL_COORDINATORS) else model
+        return coordinator_model if model == "gpt-6-astra" else model
     except KeyError as exc:
         raise ValueError(f"unknown long-horizon stage: {stage}") from exc
 
@@ -483,6 +498,50 @@ def assemble_result(draft: dict, *, brief: dict, base_dir: Path, jobs: dict) -> 
     return result
 
 
+def _audit_summary(result: dict, raw: bytes, base_dir: Path) -> dict:
+    """Project validated references only. The original result retains methods and versions."""
+    checks = []
+    for check in result["validation"]:
+        keys = ("inputs", "evidence") if check["status"] in ("PASS", "FAIL") else ("reason",)
+        checks.append({key: check[key] for key in ("criterion", "status", *keys)})
+    evidence = {ref for check in checks for ref in check.get("evidence", ())}
+    locations = {}
+    for item in result["artifact_index"]:
+        if item["id"] in evidence:
+            path = Path(item["path"])
+            if path.is_relative_to(base_dir.absolute()):
+                path = path.relative_to(base_dir.absolute())
+            locations[item["id"]] = {"path": str(path), "range": item["range"]}
+    return {
+        "result_sha256": hashlib.sha256(raw).hexdigest(),
+        "task_id": result["task_id"], "revision": result["revision"],
+        "status": result["status"], "actual_changes": result["actual_changes"],
+        "validation": checks, "evidence_locations": locations, "unfinished": result["unfinished"],
+    }
+
+
+def _audit_note(result: dict, raw: bytes, base_dir: Path, saved: dict, review: dict) -> dict:
+    """Bind an explicit review to the coordinator's receipt and the current validation."""
+    audit = _audit_summary(result, raw, base_dir)
+    expected = dict(result_valid=True, brief_version=result["brief_version"], errors=[],
+                    task_completion_verified=False, audit=audit)
+    if json.dumps(saved, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("receipt differs from current validation")
+    if not isinstance(review, dict) or set(review) != {"auditor", "decision", "findings"}:
+        raise ValueError("supply auditor, decision and findings")
+    decision, findings = review["decision"], review["findings"]
+    if review["auditor"] != "/".join(AUDITOR) or decision not in ("ACCEPT", "PARTIAL", "RETURN", "BLOCKED"):
+        raise ValueError("expected gpt-6.3-astra/high and an explicit review decision")
+    criteria = {check["criterion"] for check in audit["validation"]}
+    if not isinstance(findings, dict) or set(findings) != criteria or not all(map(_text, findings.values())):
+        raise ValueError("supply one finding per criterion")
+    if decision == "ACCEPT" and audit["status"] != "PASS":
+        raise ValueError("cannot accept an incomplete or failed result")
+    return {**review, "task_id": audit["task_id"], "revision": audit["revision"],
+            "brief_version": result["brief_version"], "result_sha256": audit["result_sha256"],
+            "result_valid": True, "status": audit["status"]}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check a crew brief or returned result; no model calls or deployment.")
     parser.add_argument("brief", type=Path)
@@ -490,10 +549,19 @@ def main() -> int:
     mode.add_argument("--result", type=Path, help="check a returned JSON result against this original dispatch brief")
     mode.add_argument("--assemble-result", type=Path, metavar="OUTPUT",
                       help="read a result draft from stdin, fill mechanical fields, then validate and save")
+    audit_mode = parser.add_mutually_exclusive_group()
+    audit_mode.add_argument("--audit-note", type=Path, metavar="RECEIPT",
+                            help="bind stdin review to a saved --audit-summary receipt and current --result")
+    audit_mode.add_argument("--audit-summary", action="store_true",
+                        help="include a compact evidence index for a valid --result, without deciding acceptance")
     parser.add_argument("--job-index", type=Path, help="single_item.py index for draft validation job IDs")
     parser.add_argument("--base-dir", type=Path, default=Path.cwd(), help="workspace for relative artifact paths (default: cwd)")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     args = parser.parse_args()
+    if args.audit_note and not args.result:
+        parser.error("--audit-note requires --result")
+    if args.audit_summary and not args.result:
+        parser.error("--audit-summary requires --result")
     if args.job_index and not args.assemble_result:
         parser.error("--job-index requires --assemble-result")
     version = None
@@ -504,12 +572,20 @@ def main() -> int:
         else:
             brief = json.loads(raw, object_pairs_hook=_unique_object)
             if args.result:
-                returned = args.result.read_text(encoding="utf-8")
+                result_bytes = args.result.read_bytes()
+                returned = result_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
                 if len(returned) > args.max_chars:
                     errors = [{"field": "$", "message": "raw result JSON exceeds the size limit"}]
                 else:
                     result = json.loads(returned, object_pairs_hook=_unique_object)
                     errors = validate_result(result, brief=brief, base_dir=args.base_dir, max_chars=args.max_chars)
+                    if args.audit_note and not errors:
+                        saved = json.loads(args.audit_note.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+                        review_text = sys.stdin.read(args.max_chars + 1)
+                        if len(review_text) > args.max_chars:
+                            raise ValueError("audit review exceeds the size limit; reference detailed evidence")
+                        review = json.loads(review_text, object_pairs_hook=_unique_object)
+                        note = _audit_note(result, result_bytes, args.base_dir, saved, review)
             elif args.assemble_result:
                 output = args.assemble_result.resolve()
                 if output == args.brief.resolve() or (args.job_index and output == args.job_index.resolve()):
@@ -536,8 +612,13 @@ def main() -> int:
                 version = brief_version(brief)
     except (OSError, UnicodeError, ValueError, RecursionError, KeyError, TypeError, AttributeError) as exc:
         errors = [{"field": "$", "message": str(exc)}]
-    print(json.dumps({"result_valid" if args.result or args.assemble_result else "packet_valid": not errors,
-                      "brief_version": version, "errors": errors, "task_completion_verified": False}, ensure_ascii=False))
+    receipt = {"result_valid" if args.result or args.assemble_result else "packet_valid": not errors,
+               "brief_version": version, "errors": errors, "task_completion_verified": False}
+    if args.audit_note and not errors:
+        receipt["note"] = note
+    if args.audit_summary and not errors:
+        receipt["audit"] = _audit_summary(result, result_bytes, args.base_dir)
+    print(json.dumps(receipt, ensure_ascii=False, separators=(",", ":") if args.audit_summary else None))
     return 1 if errors else 0
 
 
