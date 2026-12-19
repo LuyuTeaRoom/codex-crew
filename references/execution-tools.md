@@ -56,7 +56,7 @@ python3 -B scripts/policy_contract.py brief.json --base-dir /path/to/workspace \
 
 草稿写实际结论、改动、产物索引、逐项验收和遗留。产物索引给出id、path、range；程序补哈希、任务ID、修订和简报指纹。已执行的 `validation` 条目写 criterion、status、inputs、evidence；引用受管命令时给 `job_id`，程序沿用启动前记录的输入版本并生成命令、日志位置和退出码。未关联命令的检查提供已有检查凭据及当时的 `input_versions`。实际未执行的检查记录原因。由原契约校验草稿生成的九字段结果，再落盘；证据版本不匹配时退回。主模型仍核对实际产物和必要证据，再决定接续。
 
-有任务专用检查时，派工给一条可执行命令。比如 `python3 -B check_report.py && python3 -B "$policy" "$brief" --base-dir "$workspace" --assemble-result result.json < draft.json`。检查程序复用任务输入，一次报告独立错误，有错返回非零。检查所用版本写入草稿。只在本次命令成功且回执有效时采用新结果。失败时保留已有成品，不能通过流水线或收尾命令掩盖退出码。真实 FAIL、PARTIAL、BLOCKED 按原交接路径如实记录。
+有任务专用检查时，派工给一条可执行命令。比如 `python3 -B check_report.py && python3 -B "$policy" "$brief" --base-dir "$workspace" --assemble-result result.json < draft.json`。检查程序复用任务输入，一次报告独立错误，有错返回非零。给出可操作的差额。比如周报按首尾去空白后的字符数验收，超长时同时给当前长度、上限和至少应减少的字符数。正文只改一次再复核，仍超限时检查计数口径与重复内容。不同任务沿用各自的长度单位。检查所用版本写入草稿。只在本次命令成功且回执有效时采用新结果。失败时保留已有成品，不能通过流水线或收尾命令掩盖退出码。真实 FAIL、PARTIAL、BLOCKED 按原交接路径如实记录。
 
 主模型验收 Luna 时在原 `--result` 命令加 `--audit-summary`。仅校验有效时在同一回执附 `audit`，含结果原始字节 SHA-256、任务与修订、状态、改动、逐项输入与证据 ID 或未执行原因、遗留项。`evidence_locations` 按证据 ID 去重，给出文件位置和范围，相对路径以 `--base-dir` 为准。原件保留路径、范围、方法、条件和版本。无需另存摘要。有效的 PARTIAL 或 BLOCKED 仍须处理。
 

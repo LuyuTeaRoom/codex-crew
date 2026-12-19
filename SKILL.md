@@ -31,7 +31,7 @@ metadata:
 
 ## 必要的委派流程
 
-1. 读取[运行契约](templates/AGENTS.md)，按[简报格式](templates/long-horizon-contract.md)保留完整任务和约束，先区分禁止改业务文件与[禁止新建工作文件](templates/long-horizon-contract.md#只读交接)，用 `policy_contract.py <brief> --base-dir <workspace>` 校验；仅发送 `packet_valid=true` 的原件。派工给出原 brief、返回路径或消息交接方式、校验所得 `brief_version`、[Worker短契约](templates/worker-handoff.md)和可直接运行的测试、交接及本回合收尾命令，使用 `fork_turns="none"`。指纹不写回原 brief。
+1. 读取[运行契约](templates/AGENTS.md)，按[简报格式](templates/long-horizon-contract.md)保留完整任务和约束，先区分禁止改业务文件与[禁止新建工作文件](templates/long-horizon-contract.md#只读交接)，用 `policy_contract.py <brief> --base-dir <workspace>` 校验；仅发送 `packet_valid=true` 的原件。派工给出原 brief、返回路径或消息交接方式、校验所得 `brief_version`、[Worker短契约](templates/worker-handoff.md)和可直接运行的测试、交接及本回合收尾命令。量化检查同时给出实际值、目标范围和差额。派工使用 `fork_turns="none"`。指纹不写回原 brief。
 2. 原 Worker 首次读取完整 brief 和必要输入后直接执行；这次读取同时验证实际路径，无需空跑或另报READY。Worker 不加载协调/路由/审计全文，只按本任务读取必要技能与来源。
 3. Luna 合并可程序化自检，通过后在同一命令生成并校验九字段结果。主模型用原 brief [独立校验回传](templates/long-horizon-contract.md#返回结果校验)，单独取退出码和完整回执。缺失、报错、指纹不符或未通过的项不得放行。逐项核对原件，Luna 依照[Astra 审计](templates/astra-audit.md)验收。主模型一次取回关键原件和逐项短结论，完整日志留在证据位置，有疑点再展开。格式问题只补交接，保留产物。完成或失败后结束 Worker 执行。
 
